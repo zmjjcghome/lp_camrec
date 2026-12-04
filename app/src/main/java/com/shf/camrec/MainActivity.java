@@ -1,0 +1,1262 @@
+package com.shf.camrec;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * 360 行车记录仪 - 12 格卡片主界面（1.5.4）。
+ *
+ * <pre>
+ * 行1: 1 开始录制 | 2 查看录制片段 | 3 选择存储目录 | 4 日志
+ * 行2: 5 仅录事件   | 6 灵敏度       | 7 哨兵画面标签 | 8 记录仪画面标签
+ * 行3: 9-12 待定（后续功能按顺序往里填，每行四个位置）
+ * </pre>
+ *
+ * 版式按 1920x960 / 1dp=1px 设计：卡片 455 宽、行间距 12、白标题 34sp，
+ * 中行文字 34sp，底部控件 92x46。深色卡片 #1C2B39 铺在 #121820 上。
+ *
+ * 卡 7 / 卡 8 的开关直接决定烧进视频的元素（见 OsdPrefs），不是纯 UI 装饰：
+ * 关掉时间，画面上就真的没有时间。
+ */
+public final class MainActivity extends Activity {
+
+    private static final int REQ_TREE = 1001;
+    private static final int REQ_LOC = 1002;
+
+    private static final int GREEN = 0xFF1D9E75;
+    private static final int RED = 0xFFC0392B;
+    private static final int BG_ROOT = 0xFF121820;
+    private static final int BG_CARD = 0xFF1C2B39;
+    private static final int BG_TRACK = 0xFF3A4E61;
+    private static final int TXT_MAIN = 0xFFE8F0F7;
+    private static final int TXT_DIM = 0xFF7B8FA1;
+    private static final int TXT_OK = 0xFF7FE3BE;
+    private static final int TXT_BAD = 0xFFF07A5A;
+    private static final int TXT_WARN = 0xFFE29B4A;
+
+    /** 卡片内三行的高度，与设计稿一致。 */
+    private static final int H_TITLE = 58;
+    private static final int H_MID = 58;
+    private static final int H_BOT = 46;
+
+    private TextView toggleMain;
+    private TextView toggleSub;
+    private LinearLayout primaryCard;
+
+    private TextView speedBig;
+    private TextView sigLine;
+    private TextView gpsLine;
+    /** 1.5.3 门控诊断行：门控到底跑没跑、卡在哪一步，就地可看，不必去翻日志。 */
+    private TextView gateLine;
+    private TextView segTime;
+    private TextView recChip;
+
+    private TextView clipCount;
+    private TextView clipLatest;
+    private TextView usbName;
+    private TextView usbUsage;
+
+    private TextView gateHintOff;
+    private TextView gateHintOn;
+    private Track gateTrack;
+
+    private TextView sensLow;
+    private TextView sensCent;
+    private TextView sensHigh;
+    private Track sensTrack;
+
+    private SwitchView swSentryTime;
+    private SwitchView swSentryGps;
+    private SwitchView swDriveSpeed;
+    private SwitchView swDriveTime;
+    private SwitchView swDriveGps;
+
+    private Boolean lastToggleOn;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final StringBuilder log = new StringBuilder();
+
+    /** 从 U 盘读回来的统计，由后台线程更新，UI 只读。 */
+    private volatile int stickClips;
+    private volatile long stickBytes;
+    private volatile String stickLatest = "";
+    private long lastStickRefresh;
+    private volatile boolean stickBusy;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG_ROOT);
+        root.setPadding(32, 18, 32, 18);
+
+        root.addView(buildTitleBar());
+        root.addView(buildSpeedStrip());
+        root.addView(buildRow1(), rowLp(0));
+        root.addView(buildRow2(), rowLp(1));
+        root.addView(buildRow3(), rowLp(2));
+
+        setContentView(root);
+
+        OsdPrefs.load(this);
+        loadGatePrefs();
+        syncSwitches();
+        say("1.5.4 三行式界面：行车烧速度/时间/坐标，哨兵烧时间/坐标，均可单独开关");
+        say("录像 3 分钟一段 / 最多保留 " + RecService.MAX_KEEP + " 段（约 2.25 小时），写满覆盖最旧");
+        handleIntent(getIntent());
+    }
+
+    // ---------------- 顶部：标题栏 + 实时条 ----------------
+
+    private View buildTitleBar() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 56));
+
+        View accent = new View(this);
+        accent.setBackground(round(GREEN, 6));
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(6, 32);
+        alp.rightMargin = 14;
+        row.addView(accent, alp);
+
+        TextView title = new TextView(this);
+        title.setText("360 行车记录仪");
+        title.setTextColor(TXT_MAIN);
+        title.setTextSize(28f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(title);
+
+        row.addView(spacer());
+
+        recChip = chip("未录制", TXT_DIM);
+        row.addView(recChip);
+        return row;
+    }
+
+    private View buildSpeedStrip() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setBackground(round(BG_CARD, 16));
+        card.setPadding(26, 12, 26, 12);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+
+        speedBig = new TextView(this);
+        speedBig.setText("--");
+        speedBig.setTextColor(Color.WHITE);
+        speedBig.setTextSize(56f);
+        speedBig.setMinWidth(112);
+        speedBig.setGravity(Gravity.CENTER_VERTICAL);
+        speedBig.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(speedBig);
+
+        TextView unit = new TextView(this);
+        unit.setText("km/h");
+        unit.setTextColor(TXT_DIM);
+        unit.setTextSize(18f);
+        unit.setPadding(8, 20, 0, 0);
+        card.addView(unit);
+
+        View div = new View(this);
+        div.setBackgroundColor(0xFF2C3F52);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(1, 44);
+        dlp.leftMargin = 24;
+        dlp.rightMargin = 24;
+        card.addView(div, dlp);
+
+        LinearLayout sigBox = new LinearLayout(this);
+        sigBox.setOrientation(LinearLayout.VERTICAL);
+
+        sigLine = new TextView(this);
+        sigLine.setText("等待取流");
+        sigLine.setTextColor(TXT_DIM);
+        sigLine.setTextSize(22f);
+        sigLine.setTypeface(Typeface.DEFAULT_BOLD);
+        sigBox.addView(sigLine);
+
+        gpsLine = new TextView(this);
+        gpsLine.setTextColor(TXT_DIM);
+        gpsLine.setTextSize(16f);
+        gpsLine.setPadding(0, 4, 0, 0);
+        sigBox.addView(gpsLine);
+
+        gateLine = new TextView(this);
+        gateLine.setTextColor(0xFF5F7688);
+        gateLine.setTextSize(15f);
+        gateLine.setSingleLine(true);
+        gateLine.setPadding(0, 4, 0, 0);
+        sigBox.addView(gateLine);
+        card.addView(sigBox);
+
+        card.addView(spacer());
+
+        LinearLayout segBox = new LinearLayout(this);
+        segBox.setOrientation(LinearLayout.VERTICAL);
+        segBox.setGravity(Gravity.END);
+
+        segTime = new TextView(this);
+        segTime.setText("--:--");
+        segTime.setTextColor(TXT_MAIN);
+        segTime.setTextSize(26f);
+        segTime.setTypeface(Typeface.DEFAULT_BOLD);
+        segTime.setGravity(Gravity.END);
+        segBox.addView(segTime);
+
+        TextView segHint = new TextView(this);
+        segHint.setText("本段 / 03:00");
+        segHint.setTextColor(TXT_DIM);
+        segHint.setTextSize(16f);
+        segHint.setGravity(Gravity.END);
+        segBox.addView(segHint);
+        card.addView(segBox);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 116);
+        lp.topMargin = 12;
+        lp.bottomMargin = 12;
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    // ---------------- 三排卡片 ----------------
+
+    private View buildRow1() {
+        LinearLayout row = rowBox();
+
+        // 1 开始录制
+        primaryCard = (LinearLayout) cardBox();
+        toggleMain = new TextView(this);
+        toggleMain.setText("开始录制");
+        toggleMain.setTextColor(Color.WHITE);
+        toggleMain.setTextSize(44f);
+        toggleMain.setTypeface(Typeface.DEFAULT_BOLD);
+        toggleMain.setGravity(Gravity.CENTER);
+        toggleMain.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        primaryCard.addView(toggleMain);
+
+        toggleSub = new TextView(this);
+        toggleSub.setText("720P · 3 分钟一段");
+        toggleSub.setTextColor(0xFFC8F0DF);
+        toggleSub.setTextSize(22f);
+        toggleSub.setGravity(Gravity.CENTER);
+        primaryCard.addView(toggleSub);
+        primaryCard.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (RecService.running) stopRec();
+                else startRec();
+            }
+        });
+        row.addView(primaryCard, cellLp(0));
+
+        // 2 查看录制片段
+        LinearLayout clip = cardBox();
+        clip.addView(lab("查看录制片段"));
+        clipCount = midText("--");
+        clip.addView(clipCount, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_MID));
+        clipLatest = botText("--");
+        clip.addView(clipLatest, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_BOT));
+        clip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, ClipBrowserActivity.class));
+            }
+        });
+        row.addView(clip, cellLp(1));
+
+        // 3 选择存储目录
+        LinearLayout usb = cardBox();
+        usb.addView(lab("选择存储目录"));
+        usbName = midText("未选择");
+        usb.addView(usbName, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_MID));
+        usbUsage = botText("点此授权 U 盘目录");
+        usb.addView(usbUsage, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_BOT));
+        usb.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickTree();
+            }
+        });
+        row.addView(usb, cellLp(2));
+
+        // 4 日志
+        LinearLayout logs = cardBox();
+        logs.addView(lab("日志"));
+        TextView openLog = midText("查看全部 ›");
+        logs.addView(openLog, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_MID));
+        logs.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLog();
+            }
+        });
+        row.addView(logs, cellLp(3));
+        return row;
+    }
+
+    private View buildRow2() {
+        LinearLayout row = rowBox();
+
+        // 5 哨兵模式仅录事件
+        LinearLayout gate = cardBox();
+        gate.addView(lab("哨兵模式仅录事件"));
+        LinearLayout gateMid = midRow();
+        gateHintOff = midItem("关", TXT_DIM, Gravity.LEFT);
+        gateHintOn = midItem("开", TXT_MAIN, Gravity.RIGHT);
+        gateMid.addView(gateHintOff, spread());
+        gateMid.addView(gateHintOn, spread());
+        addWide(gate, gateMid, 272, H_MID);
+
+        gateTrack = new Track(this);
+        gateTrack.setMode(Track.MODE_SWITCH);
+        addWide(gate, gateTrack, 272, H_BOT);
+        gate.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleGate();
+            }
+        });
+        row.addView(gate, cellLp(0));
+
+        // 6 哨兵模式灵敏度
+        LinearLayout sens = cardBox();
+        sens.addView(lab("哨兵模式灵敏度"));
+        LinearLayout sensMid = midRow();
+        sensLow = midItem("低", TXT_DIM, Gravity.LEFT);
+        sensCent = midItem("中", TXT_MAIN, Gravity.CENTER);
+        sensHigh = midItem("高", TXT_DIM, Gravity.RIGHT);
+        sensMid.addView(sensLow, spread());
+        sensMid.addView(sensCent, spread());
+        sensMid.addView(sensHigh, spread());
+        addWide(sens, sensMid, 238, H_MID);
+
+        sensTrack = new Track(this);
+        sensTrack.setMode(Track.MODE_SLIDER);
+        sensTrack.setOnFracListener(new Track.OnFracListener() {
+            @Override
+            public void onFrac(float f, boolean done) {
+                if (done) applySensitivity(Math.round(f * 99f / 5f) * 5 + 1);
+            }
+        });
+        addWide(sens, sensTrack, 238, H_BOT);
+        sens.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askSensitivity();
+            }
+        });
+        row.addView(sens, cellLp(1));
+
+        // 7 哨兵模式画面标签（两列：时间 / 坐标）
+        LinearLayout sentry = cardBox();
+        sentry.addView(lab("哨兵模式画面标签"));
+        LinearLayout sentryMid = midRow();
+        sentryMid.addView(midItem("时间", TXT_MAIN, Gravity.LEFT), spread());
+        sentryMid.addView(midItem("坐标", TXT_MAIN, Gravity.RIGHT), spread());
+        addWide(sentry, sentryMid, 272, H_MID);
+
+        swSentryTime = new SwitchView(this);
+        swSentryGps = new SwitchView(this);
+        LinearLayout sentryBot = midRow();
+        sentryBot.addView(switchCell(swSentryTime, Gravity.LEFT), spread());
+        sentryBot.addView(switchCell(swSentryGps, Gravity.RIGHT), spread());
+        addWide(sentry, sentryBot, 272, H_BOT);
+        swSentryTime.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                flip(OsdPrefs.K_SENTRY_TIME);
+            }
+        });
+        swSentryGps.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                flip(OsdPrefs.K_SENTRY_GPS);
+            }
+        });
+        row.addView(sentry, cellLp(2));
+
+        // 8 记录仪模式画面标签（三列：速度 / 时间 / 坐标）
+        LinearLayout drive = cardBox();
+        drive.addView(lab("记录仪模式画面标签"));
+        LinearLayout driveMid = midRow();
+        driveMid.addView(midItem("速度", TXT_MAIN, Gravity.LEFT), spread());
+        driveMid.addView(midItem("时间", TXT_MAIN, Gravity.CENTER), spread());
+        driveMid.addView(midItem("坐标", TXT_MAIN, Gravity.RIGHT), spread());
+        addWide(drive, driveMid, 308, H_MID);
+
+        swDriveSpeed = new SwitchView(this);
+        swDriveTime = new SwitchView(this);
+        swDriveGps = new SwitchView(this);
+        LinearLayout driveBot = midRow();
+        driveBot.addView(switchCell(swDriveSpeed, Gravity.LEFT), spread());
+        driveBot.addView(switchCell(swDriveTime, Gravity.CENTER), spread());
+        driveBot.addView(switchCell(swDriveGps, Gravity.RIGHT), spread());
+        addWide(drive, driveBot, 308, H_BOT);
+        swDriveSpeed.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                flip(OsdPrefs.K_DRIVE_SPEED);
+            }
+        });
+        swDriveTime.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                flip(OsdPrefs.K_DRIVE_TIME);
+            }
+        });
+        swDriveGps.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                flip(OsdPrefs.K_DRIVE_GPS);
+            }
+        });
+        row.addView(drive, cellLp(3));
+        return row;
+    }
+
+    private View buildRow3() {
+        LinearLayout row = rowBox();
+        for (int i = 0; i < 4; i++) {
+            LinearLayout c = new LinearLayout(this);
+            c.setOrientation(LinearLayout.VERTICAL);
+            c.setGravity(Gravity.CENTER);
+            GradientDrawable d = new GradientDrawable();
+            d.setColor(0x00000000);
+            d.setCornerRadius(16);
+            d.setStroke(2, 0xFF2C3F52, 8, 8);
+            c.setBackground(d);
+            TextView t = new TextView(this);
+            t.setText("待定");
+            t.setTextColor(0xFF4E6274);
+            t.setTextSize(27f);
+            t.setGravity(Gravity.CENTER);
+            c.addView(t);
+            row.addView(c, cellLp(i));
+        }
+        return row;
+    }
+
+    // ---------------- 视图小工厂 ----------------
+
+    private LinearLayout rowBox() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        return row;
+    }
+
+    private LinearLayout.LayoutParams rowLp(int index) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        if (index < 2) lp.bottomMargin = 12;
+        return lp;
+    }
+
+    private LinearLayout.LayoutParams cellLp(int index) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        if (index < 3) lp.rightMargin = 12;
+        return lp;
+    }
+
+    private LinearLayout cardBox() {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setBackground(pressedBg(BG_CARD, 0xFF24384A, 16));
+        v.setPadding(26, 20, 26, 20);
+        v.setGravity(Gravity.CENTER_HORIZONTAL);
+        return v;
+    }
+
+    /** 白色标题行，高度固定 58 —— 三张卡的第一行才能对齐。 */
+    private TextView lab(String s) {
+        TextView v = new TextView(this);
+        v.setText(s);
+        v.setTextColor(TXT_MAIN);
+        v.setTextSize(34f);
+        v.setGravity(Gravity.CENTER);
+        v.setSingleLine(true);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_TITLE));
+        return v;
+    }
+
+    /** 中行大字（34sp 白）。 */
+    private TextView midText(String s) {
+        TextView v = new TextView(this);
+        v.setText(s);
+        v.setTextColor(TXT_MAIN);
+        v.setTextSize(34f);
+        v.setGravity(Gravity.CENTER);
+        v.setSingleLine(true);
+        return v;
+    }
+
+    /** 底部辅助灰字（26sp）。 */
+    private TextView botText(String s) {
+        TextView v = new TextView(this);
+        v.setText(s);
+        v.setTextColor(TXT_DIM);
+        v.setTextSize(26f);
+        v.setGravity(Gravity.CENTER);
+        v.setSingleLine(true);
+        return v;
+    }
+
+    private LinearLayout midRow() {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        return r;
+    }
+
+    /** 把一行文字/控件以固定宽度居中放进卡片（宽度 = 标题字符框宽）。 */
+    private void addWide(LinearLayout card, View v, int widthPx, int heightPx) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(widthPx, heightPx);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(v, lp);
+    }
+
+    /**
+     * 中行的一格文字（34sp）。gravity 只用来指定水平方向（LEFT / CENTER / RIGHT）。
+     * ★ 垂直方向必须强制 CENTER_VERTICAL：TextView 的默认垂直 gravity 是 TOP，
+     *   若原样透传 Gravity.LEFT / RIGHT（这两个值不含垂直位），文字会贴行顶，
+     *   而同排的 Gravity.CENTER（含垂直居中位）却居中 —— 一行三个字就会出现
+     *   「中间那个比左右高/低几像素」。6 号卡的「低中高」、8 号卡的「速度时间坐标」
+     *   都踩过这个坑。这里把水平位拆出来，垂直位统一钉成居中。
+     */
+    private TextView midItem(String s, int color, int gravity) {
+        TextView v = new TextView(this);
+        v.setText(s);
+        v.setTextColor(color);
+        v.setTextSize(34f);
+        v.setGravity((gravity & Gravity.HORIZONTAL_GRAVITY_MASK) | Gravity.CENTER_VERTICAL);
+        v.setSingleLine(true);
+        return v;
+    }
+
+    private LinearLayout.LayoutParams spread() {
+        return new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+    }
+
+    /** 92x46 的开关放进等分的列里，靠左/中/右贴边 —— 与设计稿的 space-between 一致。 */
+    private FrameLayout switchCell(View child, int gravity) {
+        FrameLayout f = new FrameLayout(this);
+        f.addView(child, new FrameLayout.LayoutParams(92, 46, gravity | Gravity.CENTER_VERTICAL));
+        return f;
+    }
+
+    private View spacer() {
+        TextView v = new TextView(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return v;
+    }
+
+    private GradientDrawable round(int fill, float radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(radius);
+        return d;
+    }
+
+    private android.graphics.drawable.Drawable pressedBg(int fill, int pressedFill,
+                                                         float radius) {
+        android.graphics.drawable.StateListDrawable s =
+                new android.graphics.drawable.StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_pressed}, round(pressedFill, radius));
+        s.addState(new int[]{}, round(fill, radius));
+        return s;
+    }
+
+    private TextView chip(String text, int color) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextSize(18f);
+        v.setTextColor(color);
+        v.setBackground(round(BG_CARD, 22));
+        v.setPadding(22, 9, 22, 9);
+        return v;
+    }
+
+    // ---------------- 状态同步 ----------------
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ensureLocationPermission();
+        SpeedSource.acquire(this);
+        ui.post(tick);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ui.removeCallbacks(tick);
+        SpeedSource.release();
+    }
+
+    private void ensureLocationPermission() {
+        if (SpeedSource.hasPermission(this)) return;
+        try {
+            requestPermissions(new String[]{
+                    android.Manifest.permission.ACCESS_FINE_LOCATION}, REQ_LOC);
+        } catch (Throwable t) {
+            say("[!] 申请定位权限失败: " + t);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(req, perms, res);
+        if (req != REQ_LOC) return;
+        boolean ok = res.length > 0 && res[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        say(ok ? "已授予定位权限，开始读 GPS 车速与坐标"
+                : "定位权限被拒 —— 车速/坐标显示 --，断流判定仍有效");
+        SpeedSource.release();
+        SpeedSource.acquire(this);
+        render();
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            render();
+            refreshStickIfDue();
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    private void render() {
+        final boolean on = RecService.running;
+
+        speedBig.setText(SpeedSource.speedText());
+        speedBig.setTextColor(SpeedSource.fresh() ? Color.WHITE : TXT_DIM);
+        gpsLine.setText(String.format(Locale.US, "%s · %s",
+                SpeedSource.coordText(), SpeedSource.accuracyText()));
+        // 门控诊断：一句话说清「在录什么、四格各有多大动静」。
+        // 1.5.4 显示四格 blob（左上/右上/左下/右下）而不是单一个最大值 ——
+        // 站在车旁走一圈，看哪一格在跳，就知道检测到底有没有在工作。
+        // 版面比值与哨兵键太长，只写日志，屏幕不放。
+        gateLine.setText(String.format(Locale.US,
+                "门控：%s ｜ blob %s 阈%d 敏%d%%",
+                RecService.gateName(), RecService.gateBlobs,
+                RecService.gateBaseline, RecService.sensitivity));
+
+        if (!on) {
+            sigLine.setText(RecService.lastError != null
+                    ? shorten(RecService.lastError, 18) : "未录制");
+            sigLine.setTextColor(RecService.lastError != null ? TXT_BAD : TXT_DIM);
+        } else if (RecService.signalOk) {
+            sigLine.setText(RecService.quadOk ? "四宫格 · 画面正常" : "画面正常");
+            sigLine.setTextColor(TXT_OK);
+        } else {
+            long s = RecService.lostSinceMs == 0 ? 0
+                    : (System.currentTimeMillis() - RecService.lostSinceMs) / 1000;
+            sigLine.setText("无画面 " + s + "s");
+            sigLine.setTextColor(TXT_BAD);
+        }
+
+        if (on) {
+            long secs = RecService.segmentStartMs == 0 ? 0
+                    : (System.currentTimeMillis() - RecService.segmentStartMs) / 1000;
+            segTime.setText(String.format(Locale.US, "%02d:%02d", secs / 60, secs % 60));
+        } else {
+            segTime.setText("--:--");
+        }
+
+        recChip.setText(on ? "录制中" : "未录制");
+        recChip.setTextColor(on ? TXT_OK : TXT_DIM);
+
+        // ---- 卡 1 ----
+        toggleMain.setText(on ? "停止录制" : "开始录制");
+        if (lastToggleOn == null || lastToggleOn != on) {
+            primaryCard.setBackground(pressedBg(on ? RED : GREEN,
+                    lighten(on ? RED : GREEN, 0.18f), 16));
+            lastToggleOn = on;
+        }
+
+        // ---- 卡 2 / 卡 3 ----
+        clipCount.setText(stickClips + " 段");
+        clipLatest.setText(stickLatest.isEmpty() ? "--" : "最新 " + stickLatest);
+        Uri tree = SafSink.treeUri(this);
+        usbName.setText(tree == null ? "未选择" : SafSink.treeName(this));
+        usbName.setTextColor(tree == null ? TXT_WARN : TXT_MAIN);
+        usbUsage.setText(tree == null ? "点此授权 U 盘目录"
+                : String.format(Locale.US, "已用 %.1f GB · %d 段",
+                stickBytes / 1073741824.0d, stickClips));
+
+        // ---- 卡 5 / 卡 6 ----
+        final boolean g = RecService.gateEnabled;
+        gateHintOn.setTextColor(g ? TXT_MAIN : TXT_DIM);
+        gateHintOff.setTextColor(g ? TXT_DIM : TXT_MAIN);
+        gateTrack.setOn(g);
+        gateTrack.setFrac(g ? 1f : 0f);
+
+        int pct = RecService.sensitivity;
+        sensTrack.setFrac((pct - 1) / 99f);
+        sensTrack.setOn(g);
+        int lvl = sensitivityLevel(pct);
+        sensLow.setTextColor(lvl == 0 ? TXT_MAIN : TXT_DIM);
+        sensCent.setTextColor(lvl == 1 ? TXT_MAIN : TXT_DIM);
+        sensHigh.setTextColor(lvl == 2 ? TXT_MAIN : TXT_DIM);
+        float alpha = g ? 1f : 0.45f;
+        sensLow.setAlpha(alpha);
+        sensCent.setAlpha(alpha);
+        sensHigh.setAlpha(alpha);
+    }
+
+    /** 每 15 秒从 U 盘读一次段数/占用，避免每秒都去内容提供者查询。 */
+    private void refreshStickIfDue() {
+        long now = System.currentTimeMillis();
+        if (now - lastStickRefresh < 15_000L || stickBusy) return;
+        lastStickRefresh = now;
+        if (SafSink.treeUri(this) == null) {
+            stickClips = 0;
+            stickBytes = 0;
+            stickLatest = "";
+            return;
+        }
+        stickBusy = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    List<SafSink.Item> all = SafSink.listClips(MainActivity.this);
+                    long bytes = 0;
+                    for (SafSink.Item it : all) bytes += it.size;
+                    stickClips = all.size();
+                    stickBytes = bytes;
+                    stickLatest = all.isEmpty() ? "" : shortStamp(all.get(all.size() - 1).name);
+                } catch (Throwable t) {
+                    // 卡拔掉了就保持上一次的数字，不要刷成 0
+                } finally {
+                    stickBusy = false;
+                }
+            }
+        }, "stick-stat").start();
+    }
+
+    /** "CamRec_20261111_165930.mp4" -> "16:59". */
+    private static String shortStamp(String name) {
+        try {
+            int i = name.lastIndexOf('_');
+            String s = name.substring(i + 10);
+            return s.substring(0, 2) + ":" + s.substring(2, 4);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static String shorten(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max - 1) + "…";
+    }
+
+    private static int lighten(int c, float f) {
+        int r = Math.min(255, (int) (Color.red(c) + (255 - Color.red(c)) * f));
+        int g = Math.min(255, (int) (Color.green(c) + (255 - Color.green(c)) * f));
+        int b = Math.min(255, (int) (Color.blue(c) + (255 - Color.blue(c)) * f));
+        return Color.rgb(r, g, b);
+    }
+
+    // ---------------- 烧录开关 ----------------
+
+    private void flip(String key) {
+        OsdPrefs.set(this, key, !OsdPrefs.get(key));
+        syncSwitches();
+        say(OsdPrefs.name(key) + "：" + (OsdPrefs.get(key) ? "烧进画面" : "不烧"));
+        render();
+    }
+
+    private void syncSwitches() {
+        swSentryTime.setOn(OsdPrefs.sentryTime);
+        swSentryGps.setOn(OsdPrefs.sentryGps);
+        swDriveSpeed.setOn(OsdPrefs.driveSpeed);
+        swDriveTime.setOn(OsdPrefs.driveTime);
+        swDriveGps.setOn(OsdPrefs.driveGps);
+    }
+
+    // ---------------- 日志 ----------------
+
+    private void showLog() {
+        TextView tv = new TextView(this);
+        tv.setText(log.toString());
+        tv.setTextColor(0xFFDDE7F0);
+        tv.setTextSize(20f);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setPadding(24, 20, 24, 20);
+        tv.setLineSpacing(8f, 1f);
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(0xFF0A1017);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle("运行日志")
+                .setView(sv)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    private void say(final String line) {
+        RecLog.write(this, line);
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                log.append(line).append('\n');
+                if (log.length() > 60000) log.delete(0, log.length() - 60000);
+            }
+        });
+    }
+
+    // ---------------- 门控 / 灵敏度 ----------------
+
+    private static int sensitivityLevel(int pct) {
+        // 31% / 50% / 66% 是原三档在新曲线上的落点，用它来点亮点阵字。
+        return pct < 40 ? 0 : (pct <= 58 ? 1 : 2);
+    }
+
+    private void loadGatePrefs() {
+        OsdPrefs.load(this);
+        RecService.gateEnabled = getSharedPreferences(RecService.PREF, MODE_PRIVATE)
+                .getBoolean(RecService.PREF_GATE, true);
+        RecService.sensitivity = RecService.loadSensitivity(this);
+    }
+
+    private void toggleGate() {
+        boolean on = !RecService.gateEnabled;
+        RecService.gateEnabled = on;
+        getSharedPreferences(RecService.PREF, MODE_PRIVATE).edit()
+                .putBoolean(RecService.PREF_GATE, on).apply();
+        say(on ? "哨兵门控：开 —— 四宫格且静止时只留前置缓冲，有动静才写 U 盘"
+                : "哨兵门控：关 —— 任何情况都全时循环录制");
+        if (!on) RecService.gateState = RecService.ST_ACTIVE;
+        render();
+    }
+
+    /** 灵敏度改成 1–100%（5% 一档），比原来低/中/高细得多。 */
+    private void askSensitivity() {
+        if (!RecService.gateEnabled) {
+            say("哨兵门控已关闭，灵敏度不生效");
+            return;
+        }
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(48, 36, 48, 12);
+
+        final TextView val = new TextView(this);
+        val.setText(RecService.sensitivity + "%");
+        val.setTextColor(TXT_MAIN);
+        val.setTextSize(42f);
+        val.setTypeface(Typeface.DEFAULT_BOLD);
+        val.setGravity(Gravity.CENTER);
+        box.addView(val);
+
+        TextView hint = new TextView(this);
+        hint.setText("越高越容易触发（宁可多录）；50% 约等于原来的「中」");
+        hint.setTextColor(TXT_DIM);
+        hint.setTextSize(20f);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0, 10, 0, 22);
+        box.addView(hint);
+
+        final SeekBar bar = new SeekBar(this);
+        bar.setMax(99);
+        bar.setProgress(Math.max(0, Math.min(99, RecService.sensitivity - 1)));
+        box.addView(bar);
+
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                int pct = 1 + Math.round(p / 5f) * 5;   // 5% 一档
+                if (pct > 100) pct = 100;
+                val.setText(pct + "%");
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                int pct = 1 + Math.round(sb.getProgress() / 5f) * 5;
+                if (pct > 100) pct = 100;
+                applySensitivity(pct);
+            }
+        });
+
+        new AlertDialog.Builder(this)
+                .setTitle("哨兵模式灵敏度")
+                .setView(box)
+                .setPositiveButton("完成", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        applySensitivity(1 + Math.round(bar.getProgress() / 5f) * 5);
+                    }
+                })
+                .show();
+    }
+
+    private void applySensitivity(int pct) {
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        if (pct == RecService.sensitivity) {
+            render();
+            return;
+        }
+        RecService.sensitivity = pct;
+        RecService.sensDirty = true;
+        getSharedPreferences(RecService.PREF, MODE_PRIVATE).edit()
+                .putInt(RecService.PREF_SENS, pct).apply();
+        say("灵敏度：" + pct + "%");
+        render();
+    }
+
+    // ---------------- 动作 ----------------
+
+    private void pickTree() {
+        if (RecService.running) {
+            say("录制中不能换目录，先停止");
+            return;
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, REQ_TREE);
+        } catch (Throwable t) {
+            say("[!] 无法打开目录选择器: " + t);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_TREE) return;
+        if (res != RESULT_OK || data == null || data.getData() == null) {
+            say("已取消");
+            return;
+        }
+        SafSink.save(this, data);
+        say("已授权 U 盘目录: " + SafSink.treeName(this));
+        lastStickRefresh = 0;
+        render();
+    }
+
+    private void startRec() {
+        if (SafSink.treeUri(this) == null) {
+            say("请先选择 U 盘目录");
+            render();
+            return;
+        }
+        Intent i = new Intent(this, RecService.class).setAction(RecService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
+        else startService(i);
+        say("开始录制");
+        render();
+    }
+
+    private void stopRec() {
+        startService(new Intent(this, RecService.class).setAction(RecService.ACTION_STOP));
+        say("停止录制");
+        render();
+    }
+
+    // ---------------- adb 调试入口（保持 1.4.x 行为） ----------------
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    /**
+     * Lets adb drive an export without touching the UI:
+     *   am start -n com.shf.camrec/.MainActivity -e export all
+     */
+    private void handleIntent(Intent i) {
+        if (i == null) return;
+        String dump = i.getStringExtra("dump");
+        if (dump != null && !dump.trim().isEmpty()) {
+            final String[] names = dump.trim().split("\\s*,\\s*");
+            say("收到按名导出指令（" + names.length + " 个片段）");
+            ui.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    exportNamed(names, false);
+                }
+            }, 600);
+            return;
+        }
+        if (i.getStringExtra("list") != null) {
+            ui.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    exportNamed(new String[0], true);
+                }
+            }, 600);
+            return;
+        }
+        String ex = i.getStringExtra("export");
+        if (ex == null) return;
+        final int n = "all".equals(ex) ? 999 : 3;
+        say("收到导出指令（" + n + " 个片段）");
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                exportClips(n);
+            }
+        }, 600);
+    }
+
+    private void exportNamed(final String[] names, final boolean listOnly) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (SafSink.treeUri(MainActivity.this) == null) {
+                    say("还没有授权 U 盘目录");
+                    return;
+                }
+                List<SafSink.Item> all = SafSink.listClips(MainActivity.this);
+                say("U 盘共 " + all.size() + " 段" + (listOnly ? "：" : "，按名匹配导出"));
+                if (listOnly) {
+                    for (SafSink.Item it : all) {
+                        say("  " + it.name + "  " + (it.size / 1024 / 1024) + " MB");
+                    }
+                    return;
+                }
+                File dir = new File(getExternalFilesDir(null), "export");
+                if (!dir.exists()) dir.mkdirs();
+                int hit = 0;
+                for (String want : names) {
+                    boolean prefix = want.endsWith("*") || !want.contains(".");
+                    String p = want.endsWith("*") ? want.substring(0, want.length() - 1) : want;
+                    List<SafSink.Item> hits = new ArrayList<>();
+                    for (SafSink.Item cand : all) {
+                        if (prefix ? cand.name.startsWith(p) : cand.name.equals(want)) {
+                            hits.add(cand);
+                        }
+                    }
+                    if (hits.isEmpty()) {
+                        say("  [!] 没找到 " + want);
+                        continue;
+                    }
+                    for (SafSink.Item it : hits) {
+                        File dst = new File(dir, it.name);
+                        try {
+                            long bytes = SafSink.importTo(MainActivity.this, it.uri, dst);
+                            hit++;
+                            say("  " + it.name + "  " + (bytes / 1024 / 1024) + " MB");
+                        } catch (Throwable t) {
+                            say("[!] " + it.name + " -> " + t);
+                        }
+                    }
+                }
+                say("按名导出完成，" + hit + " 个 → " + dir.getAbsolutePath());
+            }
+        }, "exportNamed").start();
+    }
+
+    private void exportClips(final int limit) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (SafSink.treeUri(MainActivity.this) == null) {
+                    say("还没有授权 U 盘目录");
+                    return;
+                }
+                List<SafSink.Item> all = SafSink.listClips(MainActivity.this);
+                if (all.isEmpty()) {
+                    say("U 盘里没有 " + RecService.CLIP_PREFIX + " 片段");
+                    return;
+                }
+                File dir = new File(getExternalFilesDir(null), "export");
+                if (!dir.exists()) dir.mkdirs();
+                int n = Math.min(limit, all.size());
+                say("U 盘共 " + all.size() + " 段，导出最新 " + n + " 段");
+                for (int k = all.size() - n; k < all.size(); k++) {
+                    SafSink.Item it = all.get(k);
+                    File dst = new File(dir, it.name);
+                    try {
+                        long bytes = SafSink.importTo(MainActivity.this, it.uri, dst);
+                        say("  " + it.name + "  " + (bytes / 1024 / 1024) + " MB");
+                    } catch (Throwable t) {
+                        say("[!] " + it.name + " -> " + t);
+                    }
+                }
+                say("导出完成 → " + dir.getAbsolutePath());
+            }
+        }, "export").start();
+    }
+
+    // ---------------- 自绘控件 ----------------
+
+    /**
+     * 滑块 / 开关二合一。样式与 5、6 号卡一致：灰轨 + 绿色胶囊跟随白点。
+     *
+     * MODE_SLIDER: 可拖动，5% 一档，回调给灵敏度。
+     * MODE_SWITCH: 只有两端，点一下切换。
+     */
+    static final class Track extends View {
+
+        static final int MODE_SLIDER = 0;
+        static final int MODE_SWITCH = 1;
+
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+        private int mode = MODE_SLIDER;
+        private float frac = 0.5f;
+        private boolean on = true;
+        /** 拖动时的回调：0..1。 */
+        private OnFracListener listener;
+
+        interface OnFracListener {
+            void onFrac(float f, boolean done);
+        }
+
+        Track(Context c) {
+            super(c);
+        }
+
+        void setMode(int m) {
+            mode = m;
+        }
+
+        void setOn(boolean v) {
+            if (on != v) {
+                on = v;
+                invalidate();
+            }
+        }
+
+        void setFrac(float f) {
+            f = f < 0 ? 0 : (f > 1 ? 1 : f);
+            if (Math.abs(f - frac) > 0.002f) {
+                frac = f;
+                invalidate();
+            }
+        }
+
+        void setOnFracListener(OnFracListener l) {
+            listener = l;
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            final float w = getWidth(), h = getHeight();
+            final float rad = h / 2f;
+            final float knobR = h * 0.41f;                 // 46 -> 19
+            final float usable = w - knobR * 2f;
+            final float kx = knobR + usable * frac;
+
+            p.setColor(BG_TRACK);
+            r.set(0, 0, w, h);
+            c.drawRoundRect(r, rad, rad, p);
+
+            if (on) {
+                // 绿色胶囊跟随白点：固定 1.7 倍滑柄宽，两端被轨道裁掉。
+                float pillW = knobR * 3.4f;
+                p.setColor(GREEN);
+                r.set(Math.max(0, kx - pillW / 2f), 0,
+                        Math.min(w, kx + pillW / 2f), h);
+                c.drawRoundRect(r, rad, rad, p);
+            }
+
+            p.setColor(Color.WHITE);
+            c.drawCircle(kx, h / 2f, knobR, p);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            // 开关键：不吃触摸，交给整张卡片处理点击（点哪里都能切换）
+            if (mode == MODE_SWITCH) return false;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                case MotionEvent.ACTION_MOVE: {
+                    float knobR = getHeight() * 0.41f;
+                    float usable = getWidth() - knobR * 2f;
+                    if (usable <= 0) return true;
+                    float f = (e.getX() - knobR) / usable;
+                    f = f < 0 ? 0 : (f > 1 ? 1 : f);
+                    setFrac(f);
+                    if (listener != null) listener.onFrac(f, false);
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    if (listener != null) listener.onFrac(frac, true);
+                    return true;
+                default:
+                    return super.onTouchEvent(e);
+            }
+        }
+    }
+
+    /** 92×46 绿/灰开关，白点靠右=开。 */
+    static final class SwitchView extends View {
+
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+        private boolean on = true;
+
+        SwitchView(Context c) {
+            super(c);
+        }
+
+        void setOn(boolean v) {
+            if (on != v) {
+                on = v;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            final float w = getWidth(), h = getHeight();
+            final float rad = h / 2f;
+            final float knobR = h * 0.41f;
+            p.setColor(on ? GREEN : BG_TRACK);
+            r.set(0, 0, w, h);
+            c.drawRoundRect(r, rad, rad, p);
+            p.setColor(Color.WHITE);
+            float kx = on ? w - knobR - (h - knobR * 2f) / 2f : knobR + (h - knobR * 2f) / 2f;
+            c.drawCircle(kx, h / 2f, knobR, p);
+        }
+    }
+}

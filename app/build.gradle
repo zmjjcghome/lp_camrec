@@ -1,0 +1,48 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'com.shf.camrec'
+    compileSdk 28
+    buildToolsVersion '30.0.3' // AGP 7.4 default; pinned so CI installs it
+    // xp_capture was built with NDK r26b; match it so the ION mmap helper is
+    // compiled against the same API level / toolchain the device expects.
+    ndkVersion '26.1.10909125'
+
+    defaultConfig {
+        applicationId "com.shf.camrec"
+        // MediaMuxer(FileDescriptor) needs API 26; the head unit is API 28 anyway
+        minSdk 26
+        targetSdk 28
+        versionCode 20
+        versionName "1.5.4"
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildTypes {
+        debug {
+            // self-use only, debug keystore is fine
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1' // installed by the CI workflow; avoids a PATH-dependent CMake
+        }
+    }
+
+    packagingOptions {
+        // the qcarcam client libs are prebuilt; never let AGP strip them
+        doNotStrip '**/*.so'
+    }
+}

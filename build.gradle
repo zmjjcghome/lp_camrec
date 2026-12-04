@@ -1,0 +1,36 @@
+// CamRec - 360 view screen recorder for Leapmotor C11 (SA8155P, Android 9)
+// AGP 7.4.2 + Gradle 7.6.4 + JDK 17 + compileSdk 28
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:7.4.2'
+    }
+}
+
+// Optional shared output directory. The head-unit workflow on Windows sets
+// CAMREC_OUTPUT_ROOT=D:\AndroidDev\_build in build.bat; GitHub Actions and
+// normal local builds leave it unset and use the standard app/build/ layout.
+def outputRoot = System.getenv('CAMREC_OUTPUT_ROOT')?.trim()
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    if (outputRoot) {
+        layout.buildDirectory.set(new File(outputRoot, "${rootProject.name}/${project.name}"))
+    }
+}
+
+tasks.register('cleanAll', Delete) {
+    description = 'Deletes all CamRec build outputs.'
+    if (outputRoot) {
+        delete new File(outputRoot, rootProject.name)
+    } else {
+        delete rootProject.layout.buildDirectory
+        project.subprojects.each { sub -> delete sub.layout.buildDirectory }
+    }
+}

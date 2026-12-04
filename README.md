@@ -1,0 +1,121 @@
+# CamRec
+
+CamRec 是面向 Leapmotor C11 车机（SA8155P，Android 9 / API 28）的 360° 环视录像工具。
+应用在自身沙箱内运行车机预编译的 QCARCAM 客户端（`xp_capture`），读取 `cam1` 画面并编码保存。
+
+## 构建要求
+
+| 组件 | 版本 |
+| --- | --- |
+| JDK | 17（Gradle 7.6.4 支持的最高版本线为 Java 19） |
+| Gradle | 7.6.4（由项目自带的 Gradle Wrapper 提供） |
+| Android Gradle Plugin | 7.4.2 |
+| compileSdk / targetSdk | 28 |
+| minSdk | 26 |
+| Build Tools | 30.0.3 |
+| NDK | 26.1.10909125（r26b，与预编译的 `xp_capture` 保持一致） |
+| CMake | 3.22.1 |
+
+Android SDK 组件可以通过 `sdkmanager` 安装：
+
+```sh
+sdkmanager --install \
+  "platforms;android-28" \
+  "build-tools;30.0.3" \
+  "cmake;3.22.1" \
+  "ndk;26.1.10909125"
+```
+
+`JAVA_HOME` 和 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）需要指向上面的 JDK 17 与 Android SDK。
+也可以把 SDK 路径写进本地的 `local.properties`（该文件已被 `.gitignore` 忽略）。
+
+## 本地构建
+
+Linux / macOS：
+
+```sh
+export JAVA_HOME=/path/to/jdk-17
+export ANDROID_HOME=/path/to/android-sdk
+./build.sh
+```
+
+Windows：
+
+```bat
+build.bat
+build.bat clean
+```
+
+或者直接调用 Gradle Wrapper：
+
+```sh
+./gradlew assembleDebug
+```
+
+构建产物默认位于：
+
+```
+app/build/outputs/apk/debug/app-debug.apk
+```
+
+安装到车机：
+
+```sh
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+### 可选：源码树外输出
+
+原来的 Windows 构建把输出放在 `D:\AndroidDev\_build`。现在通过环境变量
+`CAMREC_OUTPUT_ROOT` 保留了这个能力，未设置时使用标准的 `app/build/`：
+
+```bat
+set CAMREC_OUTPUT_ROOT=D:\AndroidDev\_build
+build.bat
+```
+
+`build.bat` 在检测到 `D:\AndroidDev\_build` 存在时会自动设置该变量；
+Linux / macOS 也可以在 `build.sh` 前 `export CAMREC_OUTPUT_ROOT=...`。
+此时 APK 位于 `%CAMREC_OUTPUT_ROOT%\CamRec\app\outputs\apk\debug\app-debug.apk`。
+
+## GitHub Actions
+
+工作流文件是 `.github/workflows/android-build.yml`，在以下场景触发：
+
+- 向任意分支推送
+- Pull Request
+- 在 Actions 页面手动 `workflow_dispatch`
+
+CI 会依次：
+
+1. 使用 JDK 17（Temurin）
+2. 安装 Android SDK Platform 28、Build Tools 30.0.3、CMake 3.22.1、NDK 26.1.10909125
+3. 通过 `gradle/actions/setup-gradle` 恢复 Gradle 缓存
+4. 执行 `./gradlew assembleDebug`
+5. 将 `app/build/outputs/apk/debug/app-debug.apk` 上传为 `CamRec-debug-apk` artifact
+
+在 Actions 运行详情页底部的 **Artifacts** 区域可以下载 APK。当前工作流只构建
+debug APK（使用自动生成的 debug keystore，可直接安装）；release 构建默认未签名。
+
+## 目录结构
+
+```
+.
+├── .github/workflows/android-build.yml  # GitHub Actions 构建
+├── app/
+│   ├── build.gradle                     # 模块配置（SDK / NDK / CMake 版本）
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── assets/bin/                   # 车机预编译的 xp_capture 及厂商库
+│       ├── cpp/                          # ION mmap 原生辅助库
+│       ├── java/com/shf/camrec/          # Java 源码
+│       └── res/
+├── gradle/wrapper/                       # Gradle Wrapper 配置及 jar
+├── legacy_adb/                           # 历史参考代码，不参与构建
+├── build.gradle                          # 根构建脚本
+├── settings.gradle
+├── gradle.properties
+├── gradlew / gradlew.bat                 # Gradle Wrapper 启动脚本
+├── build.sh / build.bat                  # 本地构建脚本
+└── README.md
+```
