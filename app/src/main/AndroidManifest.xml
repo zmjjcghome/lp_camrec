@@ -43,6 +43,13 @@
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
+        <!-- 1.5.6: 内置片段播放页（全屏、无状态栏），点缩略图直接进这里。 -->
+        <activity
+            android:name=".ClipPlayerActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
         <service
             android:name=".RecService"
             android:exported="false" />

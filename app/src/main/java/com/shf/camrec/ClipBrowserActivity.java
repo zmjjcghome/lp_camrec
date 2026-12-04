@@ -1,6 +1,7 @@
 package com.shf.camrec;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -37,7 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 已录片段浏览窗 —— 缩略图网格，点一下交给系统播放器。
+ * 已录片段浏览窗 —— 缩略图网格，点一下在本应用内全屏播放（1.5.6）。
  *
  * 为什么不复用系统文件管理器：U 盘那段 vfat 卷只对 ExternalStorageProvider
  * (gid media_rw) 开放，第三方文件管理器进不去，用户也就没有缩略图可看。
@@ -452,7 +453,10 @@ public final class ClipBrowserActivity extends Activity {
 
     private void play(SafSink.Item it) {
         try {
-            startActivity(SafSink.playIntent(it.uri));
+            startActivity(new Intent(this, ClipPlayerActivity.class)
+                    .putExtra(ClipPlayerActivity.EXTRA_URI, it.uri.toString())
+                    .putExtra(ClipPlayerActivity.EXTRA_NAME, it.name)
+                    .putExtra(ClipPlayerActivity.EXTRA_TITLE, clipTime(it.name)));
         } catch (Throwable t) {
             Toast.makeText(this, "打不开：" + t, Toast.LENGTH_LONG).show();
         }
