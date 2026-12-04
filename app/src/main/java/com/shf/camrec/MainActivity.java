@@ -16,10 +16,17 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -32,12 +39,12 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 360 行车记录仪 - 12 格卡片主界面（1.5.4）。
+ * 360 行车记录仪 - 12 格卡片主界面（1.5.5）。
  *
  * <pre>
  * 行1: 1 开始录制 | 2 查看录制片段 | 3 选择存储目录 | 4 日志
  * 行2: 5 仅录事件   | 6 灵敏度       | 7 哨兵画面标签 | 8 记录仪画面标签
- * 行3: 9-12 待定（后续功能按顺序往里填，每行四个位置）
+ * 行3: 9 最大循环段数 | 10-12 待定（后续功能按顺序往里填）
  * </pre>
  *
  * 版式按 1920x960 / 1dp=1px 设计：卡片 455 宽、行间距 12、白标题 34sp，
@@ -99,6 +106,10 @@ public final class MainActivity extends Activity {
     private SwitchView swDriveTime;
     private SwitchView swDriveGps;
 
+    /** 1.5.5 卡 9：最大循环段数输入框及提示行。 */
+    private EditText maxKeepInput;
+    private TextView maxKeepHint;
+
     private Boolean lastToggleOn;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final StringBuilder log = new StringBuilder();
@@ -132,7 +143,9 @@ public final class MainActivity extends Activity {
         loadGatePrefs();
         syncSwitches();
         say("1.5.4 三行式界面：行车烧速度/时间/坐标，哨兵烧时间/坐标，均可单独开关");
-        say("录像 3 分钟一段 / 最多保留 " + RecService.MAX_KEEP + " 段（约 2.25 小时），写满覆盖最旧");
+        int keep = RecService.getMaxKeep(this);
+        say("录像 3 分钟一段 / 最多保留 " + keep + " 段（约 " + keepHours(keep)
+                + " 小时），写满覆盖最旧");
         handleIntent(getIntent());
     }
 
@@ -453,7 +466,12 @@ public final class MainActivity extends Activity {
 
     private View buildRow3() {
         LinearLayout row = rowBox();
-        for (int i = 0; i < 4; i++) {
+
+        // 9 最大循环段数（1.5.5）：输入框直接改循环覆盖的保留段数。
+        row.addView(buildMaxKeepCard(), cellLp(0));
+
+        // 10-12 待定
+        for (int i = 1; i < 4; i++) {
             LinearLayout c = new LinearLayout(this);
             c.setOrientation(LinearLayout.VERTICAL);
             c.setGravity(Gravity.CENTER);
@@ -471,6 +489,132 @@ public final class MainActivity extends Activity {
             row.addView(c, cellLp(i));
         }
         return row;
+    }
+
+    /**
+     * 9 号卡：最大循环段数输入框。
+     *
+     * 输入合法数字即写入 SharedPreferences（键 max_keep），不需要「保存」按钮；
+     * RecService 每写完一段都会按当前值裁剪 U 盘上的旧片段，所以录制过程中
+     * 修改，下一段写完就生效。空/非法/越界只在失焦或按完成键时回填，不会
+     * 在打字过程中打断用户。
+     */
+    private View buildMaxKeepCard() {
+        LinearLayout card = cardBox();
+        card.addView(lab("最大循环段数"));
+
+        maxKeepInput = new EditText(this);
+        maxKeepInput.setText(String.valueOf(RecService.getMaxKeep(this)));
+        maxKeepInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        maxKeepInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        maxKeepInput.setSingleLine(true);
+        maxKeepInput.setSelectAllOnFocus(true);
+        maxKeepInput.setGravity(Gravity.CENTER);
+        maxKeepInput.setTextColor(TXT_MAIN);
+        maxKeepInput.setTextSize(34f);
+        maxKeepInput.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable box = round(0xFF24384A, 12);
+        box.setStroke(2, BG_TRACK);
+        maxKeepInput.setBackground(box);
+        maxKeepInput.setPadding(10, 0, 10, 0);
+        addWide(card, maxKeepInput, 220, H_MID);
+
+        maxKeepHint = botText(hintText(RecService.getMaxKeep(this)));
+        card.addView(maxKeepHint, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_BOT));
+
+        maxKeepInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                int v = parseKeepText(s.toString());
+                if (v >= RecService.MIN_MAX_KEEP && v <= RecService.MAX_MAX_KEEP) {
+                    saveMaxKeep(v);
+                    maxKeepHint.setTextColor(TXT_DIM);
+                    maxKeepHint.setText(hintText(v));
+                } else {
+                    maxKeepHint.setTextColor(TXT_WARN);
+                    maxKeepHint.setText(s.toString().trim().isEmpty()
+                            ? "请输入段数" : "限 1–999 段");
+                }
+            }
+        });
+        maxKeepInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) normalizeMaxKeep();
+            }
+        });
+        maxKeepInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId != EditorInfo.IME_ACTION_DONE) return false;
+                normalizeMaxKeep();
+                maxKeepInput.clearFocus();
+                InputMethodManager imm = (InputMethodManager) getSystemService(
+                        Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(maxKeepInput.getWindowToken(), 0);
+                }
+                return true;
+            }
+        });
+        return card;
+    }
+
+    /** 解析输入框里的整数；空/非数字返回 -1。越界值留给调用方判断。 */
+    private static int parseKeepText(String txt) {
+        if (txt == null || txt.trim().isEmpty()) return -1;
+        try {
+            return Integer.parseInt(txt.trim());
+        } catch (NumberFormatException t) {
+            return -1;
+        }
+    }
+
+    /** 只接受 1–999 段；越界不落盘（提示行会显示范围）。 */
+    private void saveMaxKeep(int keep) {
+        getSharedPreferences(RecService.PREF, MODE_PRIVATE).edit()
+                .putInt(RecService.PREF_MAX_KEEP, keep).apply();
+    }
+
+    /**
+     * 失焦/回车时归一化：能解析就钳到 1–999，空或非法回退到当前保存值，
+     * 并把输入框文字改回规整形式。值确有变化时记一行日志。
+     */
+    private void normalizeMaxKeep() {
+        int old = RecService.getMaxKeep(this);
+        int v = parseKeepText(maxKeepInput.getText().toString());
+        if (v < 0) v = old;
+        v = Math.max(RecService.MIN_MAX_KEEP, Math.min(RecService.MAX_MAX_KEEP, v));
+        if (v != old) {
+            saveMaxKeep(v);
+            say("最大循环段数：" + v + " 段（约 " + keepHours(v) + " 小时）");
+        }
+        String text = String.valueOf(v);
+        if (!text.equals(maxKeepInput.getText().toString())) {
+            maxKeepInput.setText(text); // 触发 watcher 再存一次同一个值，无副作用
+            maxKeepInput.setSelection(text.length());
+        }
+        maxKeepHint.setTextColor(TXT_DIM);
+        maxKeepHint.setText(hintText(v));
+    }
+
+    /** 底部灰字："约 1.0 小时 · 自动保存"。 */
+    private static String hintText(int keep) {
+        return "约 " + keepHours(keep) + " 小时 · 自动保存";
+    }
+
+    /** 3 分钟一段，换算成保留时长（小时，1 位小数）。 */
+    private static String keepHours(int keep) {
+        return String.format(Locale.US, "%.1f", keep * RecService.SEG_MS / 3_600_000.0d);
     }
 
     // ---------------- 视图小工厂 ----------------

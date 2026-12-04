@@ -23,7 +23,7 @@ import java.util.concurrent.Executors;
 /**
  * Foreground recorder: pulls cam1 through a FIFO, encodes 720p H.264, cuts a
  * new MP4 every SEG_MS, ships each finished segment to the USB stick and keeps
- * only the newest MAX_KEEP clips there (rolling overwrite).
+ * only the newest N clips there (rolling overwrite, N = getMaxKeep(), default 20).
  *
  * v1.3.0: every frame carries a live speed / clock OSD, and a stalled stream
  * produces explicit NO SIGNAL frames instead of silently freezing the MP4.
@@ -39,8 +39,16 @@ public final class RecService extends Service implements Recorder.Log {
 
     /** 3 minutes per clip. */
     public static final long SEG_MS = 3 * 60 * 1000L;
-    /** ~112 MB per 3-minute clip at 5 Mbps; 45 clips = 2.25 h and ~5 GB on an 8 GB stick. */
-    public static final int MAX_KEEP = 45;
+    /**
+     * 1.5.5: 最大循环段数从硬编码 45 改为界面可输入，默认 20 段。
+     * 3 分钟一段，20 段 ≈ 1 小时 ≈ 2.2 GB（按 5 Mbps 估算）。
+     */
+    public static final int DEFAULT_MAX_KEEP = 20;
+    /** 输入框允许的段数范围。 */
+    static final int MIN_MAX_KEEP = 1;
+    static final int MAX_MAX_KEEP = 999;
+    /** 持久化键：最大循环段数（写入后立即生效，无需重启录制）。 */
+    static final String PREF_MAX_KEEP = "max_keep";
     /** Each xp_capture run is capped; on exit the worker simply reconnects. */
     private static final int CAPTURE_RUN_SEC = 6 * 3600;
     /** No complete frame within this long => the upstream stopped feeding cam1. */
@@ -749,7 +757,7 @@ public final class RecService extends Service implements Recorder.Log {
      *
      * @param name  final name on the stick (pre-roll segments get renamed here)
      * @param event true for a protected event clip: it is never pruned and it
-     *              does not count against MAX_KEEP
+     *              does not count against getMaxKeep()
      */
     private void shipAs(File seg, String name, boolean event) {
         try {
@@ -763,7 +771,7 @@ public final class RecService extends Service implements Recorder.Log {
                 if ((eventCount % 5) == 0) checkEventQuota();
             } else {
                 say("已存入 U 盘 " + name + " (" + (n / 1024 / 1024) + " MB)");
-                int removed = SafSink.prune(this, MAX_KEEP, this);
+                int removed = SafSink.prune(this, getMaxKeep(this), this);
                 if (removed > 0) say("循环覆盖删除 " + removed + " 个旧片段");
             }
         } catch (Throwable t) {
@@ -880,6 +888,18 @@ public final class RecService extends Service implements Recorder.Log {
             return pct;
         }
         return Math.max(1, Math.min(100, p.getInt(PREF_SENS, 50)));
+    }
+
+    /**
+     * 1.5.5: 当前设置的最大循环段数，默认 {@link #DEFAULT_MAX_KEEP}（20）。
+     *
+     * 每次循环覆盖都会重新读一遍（SharedPreferences 在内存里有缓存，开销可
+     * 忽略），所以录制中在界面改了段数，下一段写完就按新值裁剪，不必重启。
+     */
+    static int getMaxKeep(Context c) {
+        int v = c.getSharedPreferences(PREF, MODE_PRIVATE)
+                .getInt(PREF_MAX_KEEP, DEFAULT_MAX_KEEP);
+        return Math.max(MIN_MAX_KEEP, Math.min(MAX_MAX_KEEP, v));
     }
 
     private static long segLenFor(int st) {
