@@ -34,7 +34,9 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.io.File;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -112,7 +114,6 @@ public final class MainActivity extends Activity {
 
     private Boolean lastToggleOn;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final StringBuilder log = new StringBuilder();
 
     /** 从 U 盘读回来的统计，由后台线程更新，UI 只读。 */
     private volatile int stickClips;
@@ -142,7 +143,8 @@ public final class MainActivity extends Activity {
         OsdPrefs.load(this);
         loadGatePrefs();
         syncSwitches();
-        say("1.5.4 三行式界面：行车烧速度/时间/坐标，哨兵烧时间/坐标，均可单独开关");
+        say("1.5.7 三行式界面：行车烧速度/时间/坐标，哨兵烧时间/坐标，均可单独开关");
+        say("1.5.7 新增：播放页左右扫动快进/快退，片段单个/批量删除，日志窗口每秒自动刷新");
         int keep = RecService.getMaxKeep(this);
         say("录像 3 分钟一段 / 最多保留 " + keep + " 段（约 " + keepHours(keep)
                 + " 小时），写满覆盖最旧");
@@ -959,33 +961,132 @@ public final class MainActivity extends Activity {
 
     // ---------------- 日志 ----------------
 
+    /** 「查看日志」窗口只显示文件末尾这么多字节：看得清最近发生了什么，也不卡。 */
+    private static final int LOG_VIEW_BYTES = 48 * 1024;
+    private static final long LOG_REFRESH_MS = 1200L;
+
+    private AlertDialog logDialog;
+    private TextView logView;
+    private ScrollView logScroll;
+    private boolean logReading;
+
+    /**
+     * 1.5.7：日志窗口改成读 RecLog 落盘的 rec.log，并且每秒自动刷新。
+     *
+     * 原来的实现只把本界面 StringBuilder 里那几行塞进对话框：服务、速度源、
+     * 片段删除写的日志一条都看不到，窗口打开后也不会自己更新 —— 看起来就像
+     * 「按钮没反应」。现在数据源就是那份文件，打开即可看全量历史。
+     */
     private void showLog() {
-        TextView tv = new TextView(this);
-        tv.setText(log.toString());
-        tv.setTextColor(0xFFDDE7F0);
-        tv.setTextSize(20f);
-        tv.setTypeface(Typeface.MONOSPACE);
-        tv.setPadding(24, 20, 24, 20);
-        tv.setLineSpacing(8f, 1f);
-        ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(0xFF0A1017);
-        sv.addView(tv);
-        new AlertDialog.Builder(this)
-                .setTitle("运行日志")
-                .setView(sv)
+        if (logDialog != null && logDialog.isShowing()) return;
+
+        logView = new TextView(this);
+        logView.setText("正在读取日志…");
+        logView.setTextColor(0xFFDDE7F0);
+        logView.setTextSize(20f);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setPadding(24, 20, 24, 20);
+        logView.setLineSpacing(8f, 1f);
+
+        logScroll = new ScrollView(this);
+        logScroll.setBackgroundColor(0xFF0A1017);
+        logScroll.addView(logView);
+
+        logDialog = new AlertDialog.Builder(this)
+                .setTitle("运行日志 · 自动刷新")
+                .setView(logScroll)
+                .setNegativeButton("清空", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        RecLog.clear(MainActivity.this);
+                        refreshLog(true);
+                    }
+                })
                 .setPositiveButton("关闭", null)
-                .show();
+                .create();
+        logDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                ui.removeCallbacks(logTick);
+                logReading = false;
+                logDialog = null;
+                logScroll = null;
+                logView = null;
+            }
+        });
+        logDialog.show();
+
+        refreshLog(true);                 // 立刻读一次，别让用户等那 1.2 秒
+        ui.postDelayed(logTick, LOG_REFRESH_MS);
+    }
+
+    /** 窗口开着就每 1.2 秒读一次；关掉后 onDismiss 会把这条回调摘掉。 */
+    private final Runnable logTick = new Runnable() {
+        @Override
+        public void run() {
+            if (logDialog == null || !logDialog.isShowing()) return;
+            refreshLog(false);
+            ui.postDelayed(this, LOG_REFRESH_MS);
+        }
+    };
+
+    /** 后台读一次日志末尾，回到 UI 线程替换文本（读文件不进主线程）。 */
+    private void refreshLog(final boolean reset) {
+        if (logReading) return;
+        logReading = true;
+        final Context ctx = this;
+        final boolean hard = reset;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String text;
+                try {
+                    text = RecLog.tail(ctx, LOG_VIEW_BYTES);
+                } catch (Throwable t) {
+                    text = "[!] 读取日志失败: " + t;
+                }
+                final String body = text.isEmpty() ? "（日志为空：还没有任何记录）" : text;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        logReading = false;
+                        applyLog(body, hard);
+                    }
+                });
+            }
+        }, "log-read").start();
+    }
+
+    /** 文本没变就不重设（每秒重设一次会让滚动位置和布局一直在抖）。 */
+    private void applyLog(String body, boolean reset) {
+        if (logView == null || logDialog == null) return;
+        boolean toBottom = reset || logAtBottom();
+        if (reset || !body.contentEquals(logView.getText())) {
+            logView.setText(body);
+        }
+        if (toBottom) {
+            // 用户手动往上翻的时候不要强行拽回底部。
+            logScroll.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (logScroll != null) logScroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
+        logDialog.setTitle("运行日志 · " + new SimpleDateFormat("HH:mm:ss", Locale.US)
+                .format(new Date()) + " 刷新");
+    }
+
+    /** 当前是不是贴着底部看（差 32px 以内都算贴底）。 */
+    private boolean logAtBottom() {
+        if (logScroll == null) return true;
+        View child = logScroll.getChildAt(0);
+        if (child == null) return true;
+        return logScroll.getScrollY() + logScroll.getHeight() >= child.getHeight() - 32;
     }
 
     private void say(final String line) {
         RecLog.write(this, line);
-        ui.post(new Runnable() {
-            @Override
-            public void run() {
-                log.append(line).append('\n');
-                if (log.length() > 60000) log.delete(0, log.length() - 60000);
-            }
-        });
     }
 
     // ---------------- 门控 / 灵敏度 ----------------
