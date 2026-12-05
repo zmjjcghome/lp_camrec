@@ -153,7 +153,11 @@ public final class Capture implements FrameSource {
             throw new Exception("FIFO 未能在 13 秒内打开（xp_capture 启动失败？）");
         }
 
-        log.say("capture started, fifo=" + fifo.getAbsolutePath());
+        log.say("capture started, cam=" + cam + " fifo=" + fifo.getAbsolutePath());
+        if (cam != 1) {
+            log.say("[CAPTURE] 注意：FIFO 回退按 1920x1300 分帧，通道 " + cam
+                    + " 若尺寸不同可能对不齐（零拷贝路径会按首帧自适应）");
+        }
         return new Capture(p, new BufferedInputStream(box[0], 1 << 20), fifo, log);
     }
 

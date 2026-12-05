@@ -78,6 +78,11 @@ final class ZeroCopyCapture implements FrameSource {
     private final FileInputStream[] fdStreams;
     private final int magic;
 
+    /** 1.5.7：映射长度与帧几何以首帧消息为准（不再写死 4,992,000 / 1920x1300）。 */
+    private volatile long mapLen;
+    private int frameW = -1;
+    private int frameH = -1;
+
     private final byte[] msgBytes = new byte[FRAME_MSG_BYTES];
     private final ByteBuffer msg = ByteBuffer.allocate(FRAME_MSG_BYTES)
             .order(ByteOrder.LITTLE_ENDIAN);
@@ -140,6 +145,7 @@ final class ZeroCopyCapture implements FrameSource {
         FileInputStream[] streams = null;
         FileDescriptor[] fds = null;
         int wrapped = 0;
+        ZeroCopyCapture z = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(
                     bin.getAbsolutePath(),
@@ -181,14 +187,10 @@ final class ZeroCopyCapture implements FrameSource {
             maps = new long[nfds];
             streams = new FileInputStream[nfds];
             for (int i = 0; i < nfds; i++) {
-                FileInputStream fis = new FileInputStream(fds[i]);
-                streams[i] = fis;
+                // 1.5.7 通道可切换：先只接管 fd，mmap 等首帧消息拿到真实
+                // w/h 再做（写死 4,992,000 的映射长度在其它通道上可能超长失败）。
+                streams[i] = new FileInputStream(fds[i]);
                 wrapped++;
-                long addr = IonMapper.mapFd(fds[i], Recorder.FRAME_BYTES);
-                if (addr <= 0) {
-                    throw new IOException("mmap ION fd[" + i + "] 失败");
-                }
-                maps[i] = addr;
             }
             // Close any fds beyond what the handshake declared.
             for (int i = nfds; i < fds.length; i++) {
@@ -202,31 +204,33 @@ final class ZeroCopyCapture implements FrameSource {
 
             if (log != null) {
                 log.say("[CAPTURE] 零拷贝已连接: " + sockFile.getName()
-                        + " fds=" + nfds + " 每帧=" + Recorder.FRAME_BYTES
-                        + "B（ION FD，无 FIFO）");
+                        + " cam=" + cam + " fds=" + nfds
+                        + "（ION FD，无 FIFO；首帧再定几何）");
             }
-            ZeroCopyCapture z = new ZeroCopyCapture(proc, sock, in, sockFile, log,
+            ZeroCopyCapture zc = new ZeroCopyCapture(proc, sock, in, sockFile, log,
                     maps, streams, magic);
-            z.startReader();
+            z = zc;
+            zc.startReader();
 
             // Handshake success is not enough: make sure the first frame
-            // actually parses and mmaps. A protocol/layout mismatch falls back
-            // to the FIFO instead of recording a black screen forever.
+            // actually parses, maps and copies. A protocol/layout mismatch falls
+            // back to the FIFO instead of recording a black screen forever.
             long firstDeadline = System.currentTimeMillis() + 2000L;
-            while (z.frames == 0 && System.currentTimeMillis() < firstDeadline
-                    && !z.isDead()) {
+            while (zc.frames == 0 && System.currentTimeMillis() < firstDeadline
+                    && !zc.isDead()) {
                 try {
                     Thread.sleep(50);
                 } catch (InterruptedException ie) {
                     break;
                 }
             }
-            if (z.frames == 0) {
-                z.stop();
-                throw new IOException("零拷贝首帧超时（服务端可能未发送有效帧）");
+            if (zc.frames == 0) {
+                zc.stop();
+                throw new IOException("零拷贝首帧超时（服务端可能未发送有效帧，或该通道无画面）");
             }
-            return z;
+            return zc;
         } catch (Throwable t) {
+            if (z != null) z.stop();
             closeQuietly(in);
             closeQuietly(sock);
             if (proc != null) {
@@ -334,15 +338,15 @@ final class ZeroCopyCapture implements FrameSource {
         }
     }
 
+    /**
+     * 1.5.7: 映射现在由读线程在首帧消息之后按真实 w/h 建立，并由 {@link #stop()}
+     * 按 {@code mapLen} 反映射、随手把 {@code mapAddr} 清零。走到这里时指针
+     * 基本已经是 0（映射到一半的情况 ensureMapped 自己清过了），所以这里只清
+     * 引用 —— 绝不拿一个猜的长度去 munmap，那会把别的映射踩坏。
+     */
     private static void unmapQuietly(long[] maps, FileInputStream[] streams) {
         if (maps != null) {
-            for (int i = 0; i < maps.length; i++) {
-                long a = maps[i];
-                maps[i] = 0;
-                if (a > 0) {
-                    try { IonMapper.unmap(a, Recorder.FRAME_BYTES); } catch (Throwable ignore) { }
-                }
-            }
+            for (int i = 0; i < maps.length; i++) maps[i] = 0;
         }
         if (streams != null) {
             for (FileInputStream fis : streams) {
@@ -394,15 +398,23 @@ final class ZeroCopyCapture implements FrameSource {
 
                 if (m != magic || type != MSG_TYPE_FRAME
                         || buffer < 0 || buffer >= mapAddr.length
-                        || w != Recorder.SRC_W || h != Recorder.SRC_H) {
+                        || w < Recorder.DST_W || h < Recorder.DST_H) {
                     skipped++;
                     if (skipped == 1 && log != null) {
                         log.say("[CAPTURE] 忽略异常帧消息 magic=0x"
                                 + Integer.toHexString(m) + " type=" + type
                                 + " cam=" + camera + " buf=" + buffer
-                                + " " + w + "x" + h);
+                                + " " + w + "x" + h + "（至少要 "
+                                + Recorder.DST_W + "x" + Recorder.DST_H + "）");
                     }
                     continue;
+                }
+                // 1.5.7 通道可切换：几何以首帧消息为准（默认通道是 1920x1300，
+                // 别的通道可能是 1280x720 之类），所以 ION/mmap 放到这里按真实
+                // 大小做，copyRows 的行宽也跟着通道走。
+                if (!ensureMapped(w, h, format)) {
+                    if (!closed) dead = true;
+                    return;
                 }
 
                 byte[] dst = acquireForCopy();
@@ -418,7 +430,7 @@ final class ZeroCopyCapture implements FrameSource {
                         return;
                     }
                     int rc = IonMapper.copyRows(addr, dst, Recorder.DST_H,
-                            Recorder.SRC_ROW, COMPACT_ROW, COMPACT_ROW);
+                            w * 2, COMPACT_ROW, COMPACT_ROW);
                     if (rc != 0) {
                         free.offer(dst);
                         dead = true;
@@ -441,12 +453,62 @@ final class ZeroCopyCapture implements FrameSource {
                 frames++;
                 if (frames == 1 && log != null) {
                     log.say("[CAPTURE] 零拷贝首帧: cam=" + camera + " buf=" + buffer
-                            + " format=" + format + " ts=" + ts);
+                            + " format=" + format + " " + w + "x" + h + " ts=" + ts);
                 }
             }
         } catch (Throwable t) {
             if (!closed) dead = true;
         }
+    }
+
+    /**
+     * 1.5.7 首帧到达后才知道这一路通道的真实几何：按 w*h*2 逐个 mmap ION fd。
+     *
+     * <p>为什么不在握手时就映射：原来的代码按默认通道写死 4,992,000 字节，
+     * 换到 1280x720 之类的通道时 ION 会拒绝「映射长度大于缓冲区」，取流直接失败。
+     * 现在映射长度随通道走，只有 w/h 变小到裁不出 1280x720 才拒绝。
+     */
+    private boolean ensureMapped(int w, int h, int format) throws IOException {
+        if (mapLen > 0) {
+            if (w != frameW || h != frameH) {
+                skipped++;
+                if (skipped == 1 && log != null) {
+                    log.say("[CAPTURE] 帧几何从 " + frameW + "x" + frameH
+                            + " 变成 " + w + "x" + h + "，按首帧继续取流");
+                }
+            }
+            return true;
+        }
+        final long bytes = (long) w * h * 2L;
+        synchronized (mapLock) {
+            if (closed) return false;
+            for (int i = 0; i < mapAddr.length; i++) {
+                long addr = IonMapper.mapFd(fdStreams[i].getFD(), bytes);
+                if (addr <= 0) {
+                    for (int j = 0; j < i; j++) {
+                        long a = mapAddr[j];
+                        mapAddr[j] = 0;
+                        if (a > 0) {
+                            try { IonMapper.unmap(a, bytes); } catch (Throwable ignore) { }
+                        }
+                    }
+                    if (log != null) {
+                        log.say("[CAPTURE] mmap ION fd[" + i + "] 失败（"
+                                + w + "x" + h + "=" + bytes + "B）");
+                    }
+                    return false;
+                }
+                mapAddr[i] = addr;
+            }
+            frameW = w;
+            frameH = h;
+            mapLen = bytes;
+        }
+        if (log != null) {
+            log.say("[CAPTURE] 首帧几何 " + w + "x" + h + " format=" + format
+                    + " 每帧=" + bytes + "B，已映射 " + mapAddr.length + " 个 ION FD");
+        }
+        return true;
     }
 
     /** Read exactly one frame message; false on EOF. */
@@ -511,11 +573,13 @@ final class ZeroCopyCapture implements FrameSource {
         try { socketFile.delete(); } catch (Throwable ignore) { }
 
         synchronized (mapLock) {
+            long len = mapLen;
+            mapLen = 0;
             for (int i = 0; i < mapAddr.length; i++) {
                 long a = mapAddr[i];
                 mapAddr[i] = 0;
-                if (a > 0) {
-                    try { IonMapper.unmap(a, Recorder.FRAME_BYTES); } catch (Throwable ignore) { }
+                if (a > 0 && len > 0) {
+                    try { IonMapper.unmap(a, len); } catch (Throwable ignore) { }
                 }
             }
         }

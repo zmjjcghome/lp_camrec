@@ -50,6 +50,13 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
 
+        <!-- 1.5.7: CAM 画面预览窗（跟随录制取流 / 未录制时自拉流）。 -->
+        <activity
+            android:name=".CamPreviewActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
         <service
             android:name=".RecService"
             android:exported="false" />

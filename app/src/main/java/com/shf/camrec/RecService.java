@@ -36,6 +36,8 @@ public final class RecService extends Service implements Recorder.Log {
 
     public static final String ACTION_START = "com.shf.camrec.START";
     public static final String ACTION_STOP = "com.shf.camrec.STOP";
+    /** 1.5.7: 录制中切换 CAM 通道（改完 pref 再发这个，服务会重开取流并另起一段）。 */
+    public static final String ACTION_CAM = "com.shf.camrec.CAM";
 
     /** 3 minutes per clip. */
     public static final long SEG_MS = 3 * 60 * 1000L;
@@ -67,7 +69,53 @@ public final class RecService extends Service implements Recorder.Log {
      * headroom there matters more than the last 5 frames per second.
      */
     private static final int FPS_HINT = 15;
-    private static final int CAM = 1;
+
+    // ---------------- 1.5.7 CAM 通道（可切换） ----------------
+
+    /**
+     * xp_capture 的 {@code --cam <id>} 参数。原先这里写死 1（本机 360 画面的通道），
+     * 但 xp_capture 本身支持 0..N（帮助里写的是 0:Front 1:Right 2:Rear 3:Left，
+     * 具体映射取决于车机厂商的 QCARCAM 配置），所以改成可配置：默认仍是 1，
+     * 界面卡 10 可以在 0→1→2→3 之间切换，长按可以输入 0..15 的自定义值。
+     */
+    static final String PREF_CAM = "cam_channel";
+    static final int CAM_DEFAULT = 1;
+    static final int CAM_MIN = 0;
+    static final int CAM_MAX = 15;
+    /** 顺序切换时走的候选（xp_capture --all 的默认 4 路）。 */
+    private static final int[] CAM_CYCLE = {0, 1, 2, 3};
+
+    /** 当前通道；越界或没存过一律回落到默认 1。 */
+    static int camChannel(Context c) {
+        int v = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                .getInt(PREF_CAM, CAM_DEFAULT);
+        return v < CAM_MIN || v > CAM_MAX ? CAM_DEFAULT : v;
+    }
+
+    /** 通道的显示名（仅按 xp_capture 的默认约定标注，实际以画面为准）。 */
+    static String camName(int id) {
+        switch (id) {
+            case 0:
+                return "前";
+            case 1:
+                return "右";
+            case 2:
+                return "后";
+            case 3:
+                return "左";
+            default:
+                return "自定义";
+        }
+    }
+
+    /** 下一个候选通道：0→1→2→3→0；自定义值(≥4) 回到 0。 */
+    static int nextCam(int id) {
+        for (int i = 0; i < CAM_CYCLE.length; i++) {
+            if (CAM_CYCLE[i] == id) return CAM_CYCLE[(i + 1) % CAM_CYCLE.length];
+        }
+        return CAM_CYCLE[0];
+    }
+
     private static final int NOTIF_ID = 0x360;
     private static final String CHANNEL = "camrec";
     /** Only clips with this prefix are ever considered for rolling overwrite. */
@@ -158,6 +206,40 @@ public final class RecService extends Service implements Recorder.Log {
     static final String PREF_GATE = "gate_enabled";
 
     private volatile FrameSource cap;
+
+    /** 1.5.7 通道切换请求：UI 发 ACTION_CAM 置位，worker 在自己线程里执行。 */
+    static volatile boolean camSwitchPending;
+
+    // ---- 1.5.7 预览共享帧：只有预览窗打开时才发布，平时不花 CPU ----
+
+    /** 预览窗是否在等画面（{@link CamPreviewActivity} 置位）。 */
+    static volatile boolean previewWanted;
+    private static final Object PREVIEW_LOCK = new Object();
+    /** 写入用（worker 线程独占）。 */
+    private static final int[] previewPixels = new int[Preview.W * Preview.H];
+    /** 读取用（双缓冲，预览窗不会读到半帧）。 */
+    private static final int[] previewFront = new int[Preview.W * Preview.H];
+    private static volatile long previewSeq;
+
+    /** 预览窗拉当前帧；false = 还没有帧（刚开始录 / 没画面）。 */
+    static boolean copyPreview(int[] dst, long[] seqOut) {
+        synchronized (PREVIEW_LOCK) {
+            if (previewSeq == 0) return false;
+            System.arraycopy(previewFront, 0, dst, 0,
+                    Math.min(dst.length, previewFront.length));
+            if (seqOut != null && seqOut.length > 0) seqOut[0] = previewSeq;
+            return true;
+        }
+    }
+
+    /** 换通道 / 停止录制时清掉旧画面，免得预览窗一直显示上一路。 */
+    static void clearPreview() {
+        synchronized (PREVIEW_LOCK) {
+            previewSeq = 0;
+            Arrays.fill(previewFront, 0xFF101010);
+        }
+    }
+
     /** Try xp_capture --socket first; FIFO is the safety net. */
     private static final boolean ZERO_COPY = true;
     private static volatile boolean zeroCopyDisabled;
@@ -194,6 +276,19 @@ public final class RecService extends Service implements Recorder.Log {
             requestStop();
             return START_NOT_STICKY;
         }
+        if (ACTION_CAM.equals(a)) {
+            // 通道只是换了个 xp_capture --cam 参数：录制中就把取流关掉，
+            // 让 worker 用新通道重连，并且另起一段，避免一个 MP4 里混两个相机。
+            int cam = camChannel(this);
+            say("[CAM] 通道切换为 " + cam + "（" + camName(cam) + "）"
+                    + (running ? "，重开取流并另起一段" : "，将在下次开始时生效"));
+            if (!running) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            camSwitchPending = true;
+            return START_NOT_STICKY;
+        }
         startForeground(NOTIF_ID, buildNotification("360 记录仪", "准备中…"));
         if (!running) startRecording();
         return START_NOT_STICKY;
@@ -202,6 +297,9 @@ public final class RecService extends Service implements Recorder.Log {
     @Override
     public void onDestroy() {
         running = false;
+        camSwitchPending = false;
+        previewWanted = false;
+        clearPreview();
         closeCapture();
         releaseWake();
         // The worker's finally block owns the SpeedSource reference; releasing
@@ -220,6 +318,7 @@ public final class RecService extends Service implements Recorder.Log {
             return;
         }
         running = true;
+        camSwitchPending = false;
         lastError = null;
         savedCount = 0;
         frameCount = 0;
@@ -239,6 +338,7 @@ public final class RecService extends Service implements Recorder.Log {
         // guessing from pixels. Reading Settings.Global needs no permission.
         SentrySource.register(this, this);
         say("哨兵：" + SentrySource.name() + "  " + SentrySource.raw());
+        say("CAM 通道=" + camChannel(this) + "（" + camName(camChannel(this)) + "）");
         SpeedSource.acquire(this);
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
@@ -275,15 +375,16 @@ public final class RecService extends Service implements Recorder.Log {
      * for a vendor protocol change, missing NDK lib or ION mmap failure.
      */
     private FrameSource openCapture() throws Exception {
+        final int cam = camChannel(this);
         if (ZERO_COPY && !zeroCopyDisabled) {
             try {
-                FrameSource z = ZeroCopyCapture.start(RecService.this, CAM, FPS_HINT,
+                FrameSource z = ZeroCopyCapture.start(RecService.this, cam, FPS_HINT,
                         CAPTURE_RUN_SEC, RecService.this);
                 zeroCopyFailures = 0;
                 return z;
             } catch (Throwable t) {
                 zeroCopyFailures++;
-                say("零拷贝取流失败（" + t + "），回退 FIFO");
+                say("零拷贝取流失败（CAM " + cam + "，" + t + "），回退 FIFO");
                 if (zeroCopyFailures >= 3) {
                     zeroCopyDisabled = true;
                     say("零拷贝模式连续失败，已禁用；本次及后续使用 FIFO");
@@ -293,7 +394,7 @@ public final class RecService extends Service implements Recorder.Log {
                 try { Thread.sleep(200); } catch (InterruptedException ignore) { }
             }
         }
-        return Capture.start(RecService.this, CAM, FPS_HINT,
+        return Capture.start(RecService.this, cam, FPS_HINT,
                 CAPTURE_RUN_SEC, RecService.this);
     }
 
@@ -332,6 +433,8 @@ public final class RecService extends Service implements Recorder.Log {
             long segStart = System.currentTimeMillis();
             long switchAt = segStart + segLenFor(ST_ACTIVE);
             long lastNotify = 0;
+            /** 1.5.7 最近一次把帧塞给预览窗的时间（5 fps 就够）。 */
+            long lastPreviewAt = 0;
             boolean everSignal = false;
             long lastHash = Long.MIN_VALUE;
             int stillFrames = 0;
@@ -360,6 +463,19 @@ public final class RecService extends Service implements Recorder.Log {
                 notifyStatus();
 
                 while (running) {
+                    // 1.5.7 通道切换：先把当前取流关掉、另起一段，再按新 --cam 重连。
+                    if (camSwitchPending) {
+                        camSwitchPending = false;
+                        long camAt = System.currentTimeMillis();
+                        closeCapture();
+                        clearPreview();
+                        enc.requestSwitch(newSegmentFile(camAt));
+                        segStart = camAt;
+                        switchAt = camAt + segLenFor(gateState);
+                        segmentStartMs = camAt;
+                        int cam = camChannel(RecService.this);
+                        say("[CAM] 已切到通道 " + cam + "（" + camName(cam) + "），另起一段录制");
+                    }
                     if (cap == null) {
                         try {
                             cap = openCapture();
@@ -379,6 +495,21 @@ public final class RecService extends Service implements Recorder.Log {
                     if (got) {
                         if (src.isCompact()) Recorder.uyvyToNv12Compact(f, nv12);
                         else Recorder.uyvyToNv12(f, nv12);
+                        // 1.5.7 预览窗要画面时，顺手把这一帧缩成 320x180 发布出去。
+                        // 必须在 recycle(f) 之前拷，f 交回池子后随时会被覆盖。
+                        if (previewWanted) {
+                            long pvAt = System.currentTimeMillis();
+                            if (pvAt - lastPreviewAt >= Preview.INTERVAL_MS) {
+                                lastPreviewAt = pvAt;
+                                Preview.toArgb(f, src.isCompact()
+                                        ? Recorder.DST_W : Recorder.SRC_W, previewPixels);
+                                synchronized (PREVIEW_LOCK) {
+                                    System.arraycopy(previewPixels, 0, previewFront, 0,
+                                            previewPixels.length);
+                                    previewSeq++;
+                                }
+                            }
+                        }
                         src.recycle(f);
                         frameCount++;
                         // Hash BEFORE the OSD is composited, otherwise the clock

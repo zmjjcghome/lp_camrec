@@ -112,6 +112,9 @@ public final class MainActivity extends Activity {
     private EditText maxKeepInput;
     private TextView maxKeepHint;
 
+    /** 1.5.7 卡 10：当前 CAM 通道（如「通道 1 · 右」）。 */
+    private TextView camValue;
+
     private Boolean lastToggleOn;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -145,6 +148,8 @@ public final class MainActivity extends Activity {
         syncSwitches();
         say("1.5.7 三行式界面：行车烧速度/时间/坐标，哨兵烧时间/坐标，均可单独开关");
         say("1.5.7 新增：播放页左右扫动快进/快退，片段单个/批量删除，日志窗口每秒自动刷新");
+        say("1.5.8 新增：CAM 通道可切换（卡 10）/ 自定义，CAM 画面预览（卡 11）"
+                + "，当前 CAM=" + RecService.camChannel(this));
         int keep = RecService.getMaxKeep(this);
         say("录像 3 分钟一段 / 最多保留 " + keep + " 段（约 " + keepHours(keep)
                 + " 小时），写满覆盖最旧");
@@ -471,26 +476,100 @@ public final class MainActivity extends Activity {
 
         // 9 最大循环段数（1.5.5）：输入框直接改循环覆盖的保留段数。
         row.addView(buildMaxKeepCard(), cellLp(0));
-
-        // 10-12 待定
-        for (int i = 1; i < 4; i++) {
-            LinearLayout c = new LinearLayout(this);
-            c.setOrientation(LinearLayout.VERTICAL);
-            c.setGravity(Gravity.CENTER);
-            GradientDrawable d = new GradientDrawable();
-            d.setColor(0x00000000);
-            d.setCornerRadius(16);
-            d.setStroke(2, 0xFF2C3F52, 8, 8);
-            c.setBackground(d);
-            TextView t = new TextView(this);
-            t.setText("待定");
-            t.setTextColor(0xFF4E6274);
-            t.setTextSize(27f);
-            t.setGravity(Gravity.CENTER);
-            c.addView(t);
-            row.addView(c, cellLp(i));
-        }
+        // 10 CAM 通道（1.5.7）：xp_capture --cam 可切换，点一下换下一个候选。
+        row.addView(buildCamCard(), cellLp(1));
+        // 11 CAM 画面（1.5.7）：预览窗，用来确认这个通道拍到的是什么。
+        row.addView(buildPreviewCard(), cellLp(2));
+        // 12 待定
+        row.addView(buildPlaceholderCard(), cellLp(3));
         return row;
+    }
+
+    /**
+     * 卡 10：CAM 通道。
+     *
+     * <p>xp_capture 支持 {@code --cam <id>}，所以通道本来就是可自定义的；这里把它
+     * 从「写死在 RecService 的 CAM=1」提到界面上：点卡片或点「切换」按钮 = 下一个
+     * 候选（0→1→2→3→0），长按 = 输入 0–15 的任意值。录制中点切换会通知服务重开
+     * 取流并另起一段，避免一个 MP4 里混进两个摄像头的画面。
+     */
+    private View buildCamCard() {
+        LinearLayout card = cardBox();
+        card.addView(lab("CAM 通道"));
+
+        camValue = midText("通道 --");
+        card.addView(camValue, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_MID));
+
+        TextView btn = pill("切换 ›", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cycleCam();
+            }
+        });
+        card.addView(pillCell(btn), new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_BOT));
+
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cycleCam();
+            }
+        });
+        card.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                askCam();
+                return true;
+            }
+        });
+        return card;
+    }
+
+    /** 卡 11：CAM 画面 —— 「显示画面」按钮打开预览窗。 */
+    private View buildPreviewCard() {
+        LinearLayout card = cardBox();
+        card.addView(lab("CAM 画面"));
+
+        TextView mid = midText("实时预览");
+        card.addView(mid, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_MID));
+
+        TextView btn = pill("显示画面", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showCamPreview();
+            }
+        });
+        card.addView(pillCell(btn), new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, H_BOT));
+
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showCamPreview();
+            }
+        });
+        return card;
+    }
+
+    /** 卡 12：待定占位，保持 12 格版式不塌。 */
+    private View buildPlaceholderCard() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setGravity(Gravity.CENTER);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(0x00000000);
+        d.setCornerRadius(16);
+        d.setStroke(2, 0xFF2C3F52, 8, 8);
+        c.setBackground(d);
+        TextView t = new TextView(this);
+        t.setText("待定");
+        t.setTextColor(0xFF4E6274);
+        t.setTextSize(27f);
+        t.setGravity(Gravity.CENTER);
+        c.addView(t);
+        return c;
     }
 
     /**
@@ -729,6 +808,31 @@ public final class MainActivity extends Activity {
         return f;
     }
 
+    /**
+     * 卡内胶囊按钮：绿底白字、与 46 高的开关同高。卡 5/6 用开关，卡 10/11 用
+     * 这个按钮（「切换」「显示画面」），视觉上仍是一套控件风格。
+     */
+    private TextView pill(String text, View.OnClickListener l) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextColor(Color.WHITE);
+        v.setTextSize(20f);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setGravity(Gravity.CENTER);
+        v.setPadding(22, 0, 22, 0);
+        v.setBackground(pressedBg(GREEN, lighten(GREEN, 0.18f), 12));
+        v.setOnClickListener(l);
+        return v;
+    }
+
+    /** 胶囊按钮放进 46 高的行里居中。 */
+    private FrameLayout pillCell(View child) {
+        FrameLayout f = new FrameLayout(this);
+        f.addView(child, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, 46, Gravity.CENTER));
+        return f;
+    }
+
     private View spacer() {
         TextView v = new TextView(this);
         v.setLayoutParams(new LinearLayout.LayoutParams(0,
@@ -887,6 +991,15 @@ public final class MainActivity extends Activity {
         sensLow.setAlpha(alpha);
         sensCent.setAlpha(alpha);
         sensHigh.setAlpha(alpha);
+
+        // ---- 卡 10：当前 CAM 通道 ----
+        if (camValue != null) camValue.setText(camLabel());
+    }
+
+    /** 「通道 1 · 右」——通道号 + xp_capture 的默认命名。 */
+    private String camLabel() {
+        int id = RecService.camChannel(this);
+        return "通道 " + id + " · " + RecService.camName(id);
     }
 
     /** 每 15 秒从 U 盘读一次段数/占用，避免每秒都去内容提供者查询。 */
@@ -1241,6 +1354,83 @@ public final class MainActivity extends Activity {
         startService(new Intent(this, RecService.class).setAction(RecService.ACTION_STOP));
         say("停止录制");
         render();
+    }
+
+    // ---------------- CAM 通道 / 画面预览（1.5.7） ----------------
+
+    /** 卡 10：切到下一个候选通道（0→1→2→3→0）。 */
+    private void cycleCam() {
+        setCam(RecService.nextCam(RecService.camChannel(this)));
+    }
+
+    /** 卡 10 长按：输入 0–15 的任意通道号（就是 xp_capture 的 --cam 值）。 */
+    private void askCam() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setText(String.valueOf(RecService.camChannel(this)));
+        input.setSelectAllOnFocus(true);
+        input.setSingleLine(true);
+        input.setGravity(Gravity.CENTER);
+        input.setTextSize(34f);
+        input.setTextColor(TXT_MAIN);
+        GradientDrawable box = round(0xFF24384A, 12);
+        box.setStroke(2, BG_TRACK);
+        input.setBackground(box);
+        input.setPadding(10, 0, 10, 0);
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(48, 32, 48, 12);
+        TextView hint = new TextView(this);
+        hint.setText("xp_capture 的 --cam 值，范围 0–15。默认约定 0:前 1:右 2:后 3:左，"
+                + "本机实际映射以「CAM 画面」里看到的为准 —— 换完看一眼画面就知道通了对不对。");
+        hint.setTextColor(TXT_DIM);
+        hint.setTextSize(18f);
+        hint.setPadding(0, 0, 0, 18);
+        wrap.addView(hint);
+        wrap.addView(input, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 72));
+
+        new AlertDialog.Builder(this)
+                .setTitle("自定义 CAM 通道")
+                .setView(wrap)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("应用", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        int v = parseKeepText(input.getText().toString());
+                        if (v < RecService.CAM_MIN || v > RecService.CAM_MAX) {
+                            say("通道号超出 0–15：" + input.getText());
+                            return;
+                        }
+                        setCam(v);
+                    }
+                })
+                .show();
+    }
+
+    /**
+     * 写 pref；录制中再发 ACTION_CAM 让服务重开取流（并另起一段，避免一段里混
+     * 两个摄像头的画面）。没在录制就等下次「开始录制」时生效。
+     */
+    private void setCam(int id) {
+        getSharedPreferences(RecService.PREF, MODE_PRIVATE).edit()
+                .putInt(RecService.PREF_CAM, id).apply();
+        say("CAM 通道 → " + id + "（" + RecService.camName(id) + "）"
+                + (RecService.running ? "，录制中：重开取流并另起一段" : "，下次开始录制生效"));
+        if (RecService.running) {
+            startService(new Intent(this, RecService.class).setAction(RecService.ACTION_CAM));
+        }
+        render();
+    }
+
+    /** 卡 11：「显示画面」——打开预览窗。 */
+    private void showCamPreview() {
+        try {
+            startActivity(new Intent(this, CamPreviewActivity.class));
+        } catch (Throwable t) {
+            say("[!] 打不开 CAM 预览: " + t);
+        }
     }
 
     // ---------------- adb 调试入口（保持 1.4.x 行为） ----------------
