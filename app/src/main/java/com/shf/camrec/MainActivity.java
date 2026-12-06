@@ -948,6 +948,10 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             if (idleRecDone) return;
+            if (userBusy()) {
+                ui.postDelayed(this, IDLE_AUTO_REC_MS);
+                return;
+            }
             idleRecDone = true;
             if (RecService.running) return;          // 已经在录，什么都不用做
             if (SafSink.treeUri(MainActivity.this) == null) {
@@ -964,13 +968,13 @@ public final class MainActivity extends Activity {
      *
      * <p>只有真的在录制时才退：没授权 U 盘目录 / 取流启动失败时留在界面，
      * 否则用户回到桌面只会看到「什么都没发生」，连日志里的原因都看不到。
-     * 正在看日志/调灵敏度（有对话框）时也不退，改成再等 10 秒。
+     * 正在看日志/调灵敏度（有对话框）或正在输入段数/通道号时也不退，改成再等。
      */
     private final Runnable idleGoHome = new Runnable() {
         @Override
         public void run() {
             if (idleHomeDone) return;
-            if (openDialogs > 0) {
+            if (userBusy()) {
                 ui.postDelayed(this, IDLE_GO_HOME_MS);
                 return;
             }
@@ -983,6 +987,14 @@ public final class MainActivity extends Activity {
             goHome();
         }
     };
+
+    /**
+     * 用户正占着界面：对话框开着，或输入框（最大循环段数）还有焦点。
+     * 这两种情况都不算「没人操作」，自动动作一律往后顺延。
+     */
+    private boolean userBusy() {
+        return openDialogs > 0 || getCurrentFocus() instanceof EditText;
+    }
 
     /** 发 HOME 意图回桌面；个别车机不认就退回「把任务压到后台」。 */
     private void goHome() {
