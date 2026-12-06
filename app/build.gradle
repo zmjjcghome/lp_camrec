@@ -56,6 +56,14 @@ android {
         }
     }
 
+    // This APK is built for the head unit (API 28), not for Play Store. AGP's
+    // lintVitalRelease would otherwise abort the signed build with
+    // "Google Play requires that apps target API level 31 or higher".
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+
     buildTypes {
         debug {
             // self-use only, debug keystore is fine
