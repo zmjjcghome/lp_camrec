@@ -100,6 +100,8 @@ public final class MainActivity extends Activity {
     private TextView gateLine;
     private TextView segTime;
     private TextView recChip;
+    /** 1.6.0 标题栏右侧：整机 CPU / 内存占用。 */
+    private TextView sysChip;
 
     private TextView clipCount;
     private TextView clipLatest;
@@ -147,6 +149,8 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // 1.6.0：整机 CPU / 内存采样（RecService 也会启动，重复调用无副作用）。
+        SystemStats.start(this);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -170,6 +174,7 @@ public final class MainActivity extends Activity {
                 + "，当前 CAM=" + RecService.camChannel(this));
         say("1.5.9 新增：打开后 5 秒无操作自动开始录制，10 秒无操作自动返回桌面"
                 + "（回桌面不中断录制）");
+        say("1.6.0 新增：标题栏显示整机 CPU / 内存占用，CPU≥90% 自动写入日志");
         int keep = RecService.getMaxKeep(this);
         say("录像 3 分钟一段 / 最多保留 " + keep + " 段（约 " + keepHours(keep)
                 + " 小时），写满覆盖最旧");
@@ -199,6 +204,13 @@ public final class MainActivity extends Activity {
         row.addView(title);
 
         row.addView(spacer());
+
+        sysChip = chip("CPU -- · 内存 --", TXT_DIM);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.rightMargin = 12;
+        row.addView(sysChip, slp);
 
         recChip = chip("未录制", TXT_DIM);
         row.addView(recChip);
@@ -1089,6 +1101,13 @@ public final class MainActivity extends Activity {
 
         recChip.setText(on ? "录制中" : "未录制");
         recChip.setTextColor(on ? TXT_OK : TXT_DIM);
+
+        // ---- 1.6.0 整机 CPU / 内存（标题栏）----
+        sysChip.setText(SystemStats.summary());
+        int sysCpu = SystemStats.cpuPercent();
+        int sysMem = SystemStats.memPercent();
+        sysChip.setTextColor((sysCpu >= SystemStats.CPU_LOG_THRESHOLD || sysMem >= 90)
+                ? TXT_WARN : TXT_DIM);
 
         // ---- 卡 1 ----
         toggleMain.setText(on ? "停止录制" : "开始录制");

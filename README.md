@@ -13,6 +13,16 @@
 - 没授权 U 盘目录或取流启动失败时不会退桌面，否则用户只会看到「什么都没发生」的
   桌面、连日志里的原因都看不到。
 
+## 整机负载显示（1.6.0）
+
+- 标题栏右侧实时显示整个 Android 系统的 **CPU%** 和 **内存%**（`SystemStats`）。
+- CPU 取 `/proc/stat` 第一行的全部核心汇总，两次采样（2 秒）求差值；内存取
+  `ActivityManager.MemoryInfo` 的系统总内存 / 可用内存，不需要额外权限。
+- CPU 达到 **90%** 时写入 `rec.log`，持续高负载最多每 30 秒记录一条，避免刷爆日志：
+  `[SYS] 系统 CPU 93%（≥90%）· 内存 71%（11.1 / 15.6 GB）`。
+- 采样线程由 `MainActivity` / `RecService` 共用（进程级单例），录制在后台继续跑时
+  同样会采样和记日志。
+
 > APK 里的包名仍是 `com.shf.camrec`，片段文件名前缀仍是 `CamRec_`（见 `RecService.CLIP_PREFIX`），
 > 改的只是显示名称「自家录制」—— 这样既不会和旧版本并存成两个 App，也不会让 U 盘上的旧片段变成孤儿。
 
@@ -133,14 +143,11 @@ CI 会依次：
 5. 执行 `./gradlew assembleRelease`，用仓库 secrets 中的 keystore 签名
 6. 用 `apksigner verify` 校验签名
 7. 将 `CamRec-release.apk` 上传为 `CamRec-apk` artifact
-8. 推送到 `main`（或手动 `workflow_dispatch`）时，把 APK 覆盖到滚动 Release
-   `apk-latest`，资产名固定为 `CamRec-release.apk`
 
-固定下载地址（每次 push `main` 自动更新，Actions 页面的 **Releases** 也能直接下载）：
-
-```
-https://github.com/<owner>/<repo>/releases/download/apk-latest/CamRec-release.apk
-```
+工作流**不再创建或更新 GitHub Release**，APK 只保存在 Actions 的 artifact 里。
+下载方式：打开对应 run 页面（例如仓库 **Actions → Android Build**），
+在页面底部的 **Artifacts** 区域点击 `CamRec-apk` 即可下载 zip，解压后得到
+`CamRec-release.apk`。
 
 需要配置的仓库 Secrets（Settings → Secrets and variables → Actions）：
 
@@ -151,8 +158,8 @@ https://github.com/<owner>/<repo>/releases/download/apk-latest/CamRec-release.ap
 | `KEY_ALIAS` | 是 | 签名别名 |
 | `KEY_PASSWORD` | 否 | 密钥密码，未配置时使用 `KEYSTORE_PASSWORD` |
 
-Pull Request 构建拿不到 secrets，会自动退回 `./gradlew assembleDebug`，
-只上传 artifact、不发布 Release。首次换签名安装前请先 `adb uninstall com.shf.camrec`。
+Pull Request 构建拿不到 secrets，会自动退回 `./gradlew assembleDebug`，只上传 artifact。
+首次换签名安装前请先 `adb uninstall com.shf.camrec`。
 
 ## 目录结构
 
