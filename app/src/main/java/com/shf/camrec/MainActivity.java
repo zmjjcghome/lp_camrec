@@ -41,12 +41,12 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 360 行车记录仪 - 12 格卡片主界面（1.5.5）。
+ * 录制管家 - 12 格卡片主界面（1.5.9）。
  *
  * <pre>
  * 行1: 1 开始录制 | 2 查看录制片段 | 3 选择存储目录 | 4 日志
  * 行2: 5 仅录事件   | 6 灵敏度       | 7 哨兵画面标签 | 8 记录仪画面标签
- * 行3: 9 最大循环段数 | 10-12 待定（后续功能按顺序往里填）
+ * 行3: 9 最大循环段数 | 10 CAM 通道 | 11 CAM 画面 | 12 待定
  * </pre>
  *
  * 版式按 1920x960 / 1dp=1px 设计：卡片 455 宽、行间距 12、白标题 34sp，
@@ -54,11 +54,24 @@ import java.util.Locale;
  *
  * 卡 7 / 卡 8 的开关直接决定烧进视频的元素（见 OsdPrefs），不是纯 UI 装饰：
  * 关掉时间，画面上就真的没有时间。
+ *
+ * 1.5.9 无人值守：界面打开后 5 秒没有任何操作就自动开始录制，10 秒仍然
+ * 没有操作就自动回桌面（录制在前台服务里继续跑）。任何一次触摸/按键都会
+ * 把这两个计时器清零重数，所以正常在界面上操作不会被踢走。
  */
 public final class MainActivity extends Activity {
 
     private static final int REQ_TREE = 1001;
     private static final int REQ_LOC = 1002;
+
+    /**
+     * 1.5.9 空闲自动动作的两个时间点。
+     *
+     * <p>从「进入前台」或「最后一次触摸/按键」开始算：5 秒自动开始录制，
+     * 10 秒自动回桌面。录制不会因为回桌面而中断 —— RecService 是前台服务。
+     */
+    private static final long IDLE_AUTO_REC_MS = 5_000L;
+    private static final long IDLE_GO_HOME_MS = 10_000L;
 
     private static final int GREEN = 0xFF1D9E75;
     private static final int RED = 0xFFC0392B;
@@ -116,6 +129,11 @@ public final class MainActivity extends Activity {
     private TextView camValue;
 
     private Boolean lastToggleOn;
+    /** 1.5.9 空闲自动动作：本次前台会话是否已经自动开始录制 / 已经退过桌面。 */
+    private boolean idleRecDone;
+    private boolean idleHomeDone;
+    /** 当前打开的对话框数：看日志/调灵敏度时不算「没人操作」，别把人踢回桌面。 */
+    private int openDialogs;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     /** 从 U 盘读回来的统计，由后台线程更新，UI 只读。 */
@@ -150,6 +168,8 @@ public final class MainActivity extends Activity {
         say("1.5.7 新增：播放页左右扫动快进/快退，片段单个/批量删除，日志窗口每秒自动刷新");
         say("1.5.8 新增：CAM 通道可切换（卡 10）/ 自定义，CAM 画面预览（卡 11）"
                 + "，当前 CAM=" + RecService.camChannel(this));
+        say("1.5.9 新增：打开后 5 秒无操作自动开始录制，10 秒无操作自动返回桌面"
+                + "（回桌面不中断录制）");
         int keep = RecService.getMaxKeep(this);
         say("录像 3 分钟一段 / 最多保留 " + keep + " 段（约 " + keepHours(keep)
                 + " 小时），写满覆盖最旧");
@@ -172,7 +192,7 @@ public final class MainActivity extends Activity {
         row.addView(accent, alp);
 
         TextView title = new TextView(this);
-        title.setText("360 行车记录仪");
+        title.setText("录制管家");
         title.setTextColor(TXT_MAIN);
         title.setTextSize(28f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -874,13 +894,116 @@ public final class MainActivity extends Activity {
         ensureLocationPermission();
         SpeedSource.acquire(this);
         ui.post(tick);
+        resetIdleTimers();      // 1.5.9 无人值守：重新开始数 5 秒 / 10 秒
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         ui.removeCallbacks(tick);
+        cancelIdleTimers();
         SpeedSource.release();
+    }
+
+    // ---------------- 1.5.9 空闲自动动作 ----------------
+
+    /**
+     * 重新开始空闲计时。进入前台、以及任何一次触摸按下的瞬间都会调用它，
+     * 所以「5 秒 / 10 秒」永远是从最后一次操作算起，而不是从开机算起。
+     */
+    private void resetIdleTimers() {
+        ui.removeCallbacks(idleAutoRec);
+        ui.removeCallbacks(idleGoHome);
+        idleRecDone = false;
+        idleHomeDone = false;
+        ui.postDelayed(idleAutoRec, IDLE_AUTO_REC_MS);
+        ui.postDelayed(idleGoHome, IDLE_GO_HOME_MS);
+    }
+
+    /** 界面不在前台时不要计时：录像/取片段时不该突然被拉回桌面。 */
+    private void cancelIdleTimers() {
+        ui.removeCallbacks(idleAutoRec);
+        ui.removeCallbacks(idleGoHome);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) resetIdleTimers();
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent ev) {
+        if (ev.getAction() == KeyEvent.ACTION_DOWN) resetIdleTimers();
+        return super.dispatchKeyEvent(ev);
+    }
+
+    /**
+     * 5 秒无操作：没在录就自动开始。
+     *
+     * <p>没授权 U 盘目录时 startRec() 会在日志里写「请先选择 U 盘目录」，
+     * 这里只多说一句「本来想自动开始」，不强行弹窗，免得打断。
+     */
+    private final Runnable idleAutoRec = new Runnable() {
+        @Override
+        public void run() {
+            if (idleRecDone) return;
+            idleRecDone = true;
+            if (RecService.running) return;          // 已经在录，什么都不用做
+            if (SafSink.treeUri(MainActivity.this) == null) {
+                say("5 秒无操作：想自动开始录制，但还没有授权 U 盘目录");
+                return;
+            }
+            say("5 秒无操作：自动开始录制");
+            startRec();
+        }
+    };
+
+    /**
+     * 10 秒无操作：回桌面。录制跑在 RecService 前台服务里，回桌面不会中断。
+     *
+     * <p>只有真的在录制时才退：没授权 U 盘目录 / 取流启动失败时留在界面，
+     * 否则用户回到桌面只会看到「什么都没发生」，连日志里的原因都看不到。
+     * 正在看日志/调灵敏度（有对话框）时也不退，改成再等 10 秒。
+     */
+    private final Runnable idleGoHome = new Runnable() {
+        @Override
+        public void run() {
+            if (idleHomeDone) return;
+            if (openDialogs > 0) {
+                ui.postDelayed(this, IDLE_GO_HOME_MS);
+                return;
+            }
+            idleHomeDone = true;
+            if (!RecService.running) {
+                say("10 秒无操作：当前没有录制（未授权 U 盘目录？），留在界面");
+                return;
+            }
+            say("10 秒无操作：自动返回桌面，录制在后台继续");
+            goHome();
+        }
+    };
+
+    /** 发 HOME 意图回桌面；个别车机不认就退回「把任务压到后台」。 */
+    private void goHome() {
+        try {
+            startActivity(new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Throwable t) {
+            say("[!] 返回桌面失败，改为压到后台: " + t);
+            moveTaskToBack(true);
+        }
+    }
+
+    /** 对话框显示期间不算「没人操作」；关掉后重新开始数 5 秒 / 10 秒。 */
+    private void dialogOpened() {
+        openDialogs++;
+    }
+
+    private void dialogClosed() {
+        if (openDialogs > 0) openDialogs--;
+        resetIdleTimers();
     }
 
     private void ensureLocationPermission() {
@@ -1125,8 +1248,10 @@ public final class MainActivity extends Activity {
                 logDialog = null;
                 logScroll = null;
                 logView = null;
+                dialogClosed();
             }
         });
+        dialogOpened();
         logDialog.show();
 
         refreshLog(true);                 // 立刻读一次，别让用户等那 1.2 秒
@@ -1278,6 +1403,7 @@ public final class MainActivity extends Activity {
             }
         });
 
+        dialogOpened();
         new AlertDialog.Builder(this)
                 .setTitle("哨兵模式灵敏度")
                 .setView(box)
@@ -1285,6 +1411,12 @@ public final class MainActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         applySensitivity(1 + Math.round(bar.getProgress() / 5f) * 5);
+                    }
+                })
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    @Override
+                    public void onDismiss(DialogInterface d) {
+                        dialogClosed();
                     }
                 })
                 .show();
@@ -1391,6 +1523,7 @@ public final class MainActivity extends Activity {
         wrap.addView(input, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 72));
 
+        dialogOpened();
         new AlertDialog.Builder(this)
                 .setTitle("自定义 CAM 通道")
                 .setView(wrap)
@@ -1404,6 +1537,12 @@ public final class MainActivity extends Activity {
                             return;
                         }
                         setCam(v);
+                    }
+                })
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    @Override
+                    public void onDismiss(DialogInterface d) {
+                        dialogClosed();
                     }
                 })
                 .show();

@@ -260,7 +260,7 @@ public final class RecService extends Service implements Recorder.Log {
         super.onCreate();
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "360 录制",
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "录制管家",
                     NotificationManager.IMPORTANCE_LOW);
             ch.setShowBadge(false);
             ch.enableVibration(false);
@@ -289,7 +289,7 @@ public final class RecService extends Service implements Recorder.Log {
             camSwitchPending = true;
             return START_NOT_STICKY;
         }
-        startForeground(NOTIF_ID, buildNotification("360 记录仪", "准备中…"));
+        startForeground(NOTIF_ID, buildNotification("录制管家", "准备中…"));
         if (!running) startRecording();
         return START_NOT_STICKY;
     }
@@ -1090,7 +1090,7 @@ public final class RecService extends Service implements Recorder.Log {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
             try {
-                nm.notify(NOTIF_ID, buildNotification("360 记录仪", body));
+                nm.notify(NOTIF_ID, buildNotification("录制管家", body));
             } catch (Throwable ignore) {
             }
         }
