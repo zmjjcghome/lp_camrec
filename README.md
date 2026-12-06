@@ -1,6 +1,6 @@
-# 录制管家（CamRec）
+# 自家录制（CamRec）
 
-录制管家（原名 CamRec）是面向 Leapmotor C11 车机（SA8155P，Android 9 / API 28）的 360° 环视录像工具。
+自家录制（原名 CamRec，曾用显示名「录制管家」）是面向 Leapmotor C11 车机（SA8155P，Android 9 / API 28）的 360° 环视录像工具。
 应用在自身沙箱内运行车机预编译的 QCARCAM 客户端（`xp_capture`），读取 `cam1` 画面并编码保存。
 
 ## 无人值守（1.5.9）
@@ -14,7 +14,7 @@
   桌面、连日志里的原因都看不到。
 
 > APK 里的包名仍是 `com.shf.camrec`，片段文件名前缀仍是 `CamRec_`（见 `RecService.CLIP_PREFIX`），
-> 改的只是显示名称 —— 这样既不会和旧版本并存成两个 App，也不会让 U 盘上的旧片段变成孤儿。
+> 改的只是显示名称「自家录制」—— 这样既不会和旧版本并存成两个 App，也不会让 U 盘上的旧片段变成孤儿。
 
 ## 构建要求
 
@@ -77,6 +77,31 @@ app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+### 签名 release APK
+
+release 构建会读取以下环境变量，全部就绪时自动使用指定 keystore 签名
+（逻辑在 `app/build.gradle` 顶部）；未配置时 release 变体保持未签名，
+`assembleDebug` 和日常开发流程不受影响：
+
+| 环境变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `KEYSTORE_FILE` | 否 | keystore 路径，默认 `app/release.jks` |
+| `KEYSTORE_PASSWORD` | 是 | keystore 库密码 |
+| `KEY_ALIAS` | 是 | 签名别名 |
+| `KEY_PASSWORD` | 否 | 密钥密码，未配置时与 `KEYSTORE_PASSWORD` 相同 |
+
+```sh
+export KEYSTORE_PASSWORD='...'
+export KEY_ALIAS='...'
+# export KEYSTORE_FILE=$PWD/app/release.jks   # 默认就是它
+./gradlew assembleRelease
+```
+
+产物位于 `app/build/outputs/apk/release/app-release.apk`，签名同时启用 V1 + V2 方案。
+
+> 旧版本是用自动生成的 debug keystore 签名的，签名不同无法覆盖安装；
+> 换用自家 keystore 后第一次安装要先卸载旧版：`adb uninstall com.shf.camrec`。
+
 ### 可选：源码树外输出
 
 原来的 Windows 构建把输出放在 `D:\AndroidDev\_build`。现在通过环境变量
@@ -104,11 +129,30 @@ CI 会依次：
 1. 使用 JDK 17（Temurin）
 2. 安装 Android SDK Platform 28、Build Tools 30.0.3、CMake 3.22.1、NDK 26.1.10909125
 3. 通过 `gradle/actions/setup-gradle` 恢复 Gradle 缓存
-4. 执行 `./gradlew assembleDebug`
-5. 将 `app/build/outputs/apk/debug/app-debug.apk` 上传为 `CamRec-debug-apk` artifact
+4. 解码并校验 keystore（`app/release.jks`）
+5. 执行 `./gradlew assembleRelease`，用仓库 secrets 中的 keystore 签名
+6. 用 `apksigner verify` 校验签名
+7. 将 `CamRec-release.apk` 上传为 `CamRec-apk` artifact
+8. 推送到 `main`（或手动 `workflow_dispatch`）时，把 APK 覆盖到滚动 Release
+   `apk-latest`，资产名固定为 `CamRec-release.apk`
 
-在 Actions 运行详情页底部的 **Artifacts** 区域可以下载 APK。当前工作流只构建
-debug APK（使用自动生成的 debug keystore，可直接安装）；release 构建默认未签名。
+固定下载地址（每次 push `main` 自动更新，Actions 页面的 **Releases** 也能直接下载）：
+
+```
+https://github.com/<owner>/<repo>/releases/download/apk-latest/CamRec-release.apk
+```
+
+需要配置的仓库 Secrets（Settings → Secrets and variables → Actions）：
+
+| Secret | 必填 | 说明 |
+| --- | --- | --- |
+| `KEYSTORE_BASE64` | 是 | keystore 的 Base64，例如 Linux 下 `base64 -w 0 release.jks` |
+| `KEYSTORE_PASSWORD` | 是 | keystore 库密码 |
+| `KEY_ALIAS` | 是 | 签名别名 |
+| `KEY_PASSWORD` | 否 | 密钥密码，未配置时使用 `KEYSTORE_PASSWORD` |
+
+Pull Request 构建拿不到 secrets，会自动退回 `./gradlew assembleDebug`，
+只上传 artifact、不发布 Release。首次换签名安装前请先 `adb uninstall com.shf.camrec`。
 
 ## 目录结构
 

@@ -41,7 +41,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 录制管家 - 12 格卡片主界面（1.5.9）。
+ * 自家录制 - 12 格卡片主界面（1.5.9）。
  *
  * <pre>
  * 行1: 1 开始录制 | 2 查看录制片段 | 3 选择存储目录 | 4 日志
@@ -192,7 +192,7 @@ public final class MainActivity extends Activity {
         row.addView(accent, alp);
 
         TextView title = new TextView(this);
-        title.setText("录制管家");
+        title.setText(R.string.app_name);
         title.setTextColor(TXT_MAIN);
         title.setTextSize(28f);
         title.setTypeface(Typeface.DEFAULT_BOLD);

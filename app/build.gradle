@@ -1,5 +1,26 @@
 apply plugin: 'com.android.application'
 
+// ---------------------------------------------------------------------------
+// Release signing
+//
+// CI decodes secrets.KEYSTORE_BASE64 into app/release.jks and exports the
+// credentials as environment variables (see .github/workflows/android-build.yml).
+// Local builds can point at any keystore with KEYSTORE_FILE; when nothing is
+// configured the release variant simply stays unsigned, so assembleDebug and
+// the usual developer flow keep working without a keystore.
+//
+//   KEYSTORE_FILE      path to the .jks (default: app/release.jks)
+//   KEYSTORE_PASSWORD  store password
+//   KEY_ALIAS          key alias
+//   KEY_PASSWORD       key password (optional, defaults to KEYSTORE_PASSWORD)
+// ---------------------------------------------------------------------------
+def keystoreEnvPath = System.getenv('KEYSTORE_FILE')?.trim()
+def releaseKeystore = keystoreEnvPath ? file(keystoreEnvPath) : file('release.jks')
+def releaseStorePassword = System.getenv('KEYSTORE_PASSWORD')?.trim()
+def releaseKeyAlias = System.getenv('KEY_ALIAS')?.trim()
+def releaseKeyPassword = System.getenv('KEY_PASSWORD')?.trim() ?: releaseStorePassword
+def hasReleaseSigning = releaseKeystore.isFile() && releaseStorePassword && releaseKeyAlias
+
 android {
     namespace 'com.shf.camrec'
     compileSdk 28
@@ -20,12 +41,30 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile releaseKeystore
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+                // The head unit installs via adb / PackageManager on API 28;
+                // keep both schemes so any installer path accepts the APK.
+                enableV1Signing true
+                enableV2Signing true
+            }
+        }
+    }
+
     buildTypes {
         debug {
             // self-use only, debug keystore is fine
         }
         release {
             minifyEnabled false
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

@@ -5,16 +5,22 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Publishing the rolling APK release needs write access; PR runs are read-only
+# anyway and never publish.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: android-build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RELEASE_TAG: apk-latest
+  RELEASE_ASSET: CamRec-release.apk
+
 jobs:
-  build-debug:
-    name: Build debug APK
+  build-apk:
+    name: Build signed APK (自家录制)
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -46,15 +52,90 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Build debug APK
+      # Fork PRs do not receive repo secrets, so only the signed builds (push /
+      # manual dispatch) decode the keystore. PRs fall back to a debug APK.
+      - name: Decode and verify Keystore
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --console=plain --stacktrace
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::secrets.KEYSTORE_BASE64 未配置，无法签名 release APK"
+            exit 1
+          fi
+          mkdir -p app
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/release.jks
+          chmod 600 app/release.jks
+          ls -l app/release.jks
+          # 提前用 keytool 校验库密码和别名，签名问题不必等到构建最后才暴露
+          keytool -list -keystore app/release.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
+          echo "release.jks OK (alias=$KEY_ALIAS)"
 
-      - name: Upload debug APK
+      - name: Build APK
+        id: build
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/app/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          # Optional; app/build.gradle falls back to KEYSTORE_PASSWORD.
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # No secrets on PRs: smoke-test with a debug APK instead.
+            ./gradlew assembleDebug --console=plain --stacktrace
+            cp app/build/outputs/apk/debug/app-debug.apk CamRec-debug.apk
+            echo "apk=CamRec-debug.apk" >> "$GITHUB_OUTPUT"
+          else
+            ./gradlew assembleRelease --console=plain --stacktrace
+            apk="app/build/outputs/apk/release/app-release.apk"
+            "${ANDROID_HOME}/build-tools/30.0.3/apksigner" verify \
+              --verbose --print-certs "$apk"
+            cp "$apk" "${RELEASE_ASSET}"
+            echo "apk=${RELEASE_ASSET}" >> "$GITHUB_OUTPUT"
+          fi
+          ls -lh CamRec-*.apk
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
-          name: CamRec-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: CamRec-apk
+          path: ${{ steps.build.outputs.apk }}
           if-no-files-found: error
           retention-days: 30
+
+      # A rolling release keeps one stable download URL per repository:
+      #   https://github.com/<owner>/<repo>/releases/download/apk-latest/CamRec-release.apk
+      # Every push to main replaces the asset, so the APK can always be
+      # re-downloaded without digging through expired artifacts.
+      - name: Publish APK to GitHub Releases
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.build.outputs.apk }}
+        run: |
+          set -euo pipefail
+          notes=$(printf '%s\n\n%s\n%s\n%s\n\n%s\n' \
+            "自家录制（CamRec）最新签名 APK，每次推送 main 自动更新。" \
+            "- 提交：\`${GITHUB_SHA}\`" \
+            "- 构建：[#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})" \
+            "- 文件：\`${RELEASE_ASSET}\`" \
+            "安装：\`adb install -r ${RELEASE_ASSET}\`")
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" --title "自家录制 · 最新 APK" --notes "$notes"
+          else
+            gh release create "${RELEASE_TAG}" --title "自家录制 · 最新 APK" \
+              --notes "$notes" --target "$GITHUB_SHA"
+          fi
+          gh release upload "${RELEASE_TAG}" "$APK" --clobber
+
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${RELEASE_ASSET}"
+          {
+            echo "### APK 已发布"
+            echo
+            echo "[${RELEASE_ASSET}](${url})"
+          } >> "$GITHUB_STEP_SUMMARY"
