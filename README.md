@@ -1,6 +1,6 @@
-# 自家录制（CamRec）
+# 车机监控（CamRec）
 
-自家录制（原名 CamRec，曾用显示名「录制管家」）是面向 Leapmotor C11 车机（SA8155P，Android 9 / API 28）的 360° 环视录像工具。
+车机监控（原名 CamRec，曾用显示名「录制管家」「自家录制」）是面向 Leapmotor C11 车机（SA8155P，Android 9 / API 28）的 360° 环视录像工具。
 应用在自身沙箱内运行车机预编译的 QCARCAM 客户端（`xp_capture`），读取 `cam1` 画面并编码保存。
 
 ## 无人值守（1.5.9）
@@ -13,18 +13,29 @@
 - 没授权 U 盘目录或取流启动失败时不会退桌面，否则用户只会看到「什么都没发生」的
   桌面、连日志里的原因都看不到。
 
-## 整机负载显示（1.6.0）
+## CPU / 内存显示（1.6.0，1.6.1 兼容 Android 8+）
 
-- 标题栏右侧实时显示整个 Android 系统的 **CPU%** 和 **内存%**（`SystemStats`）。
-- CPU 取 `/proc/stat` 第一行的全部核心汇总，两次采样（2 秒）求差值；内存取
+- 标题栏右侧实时显示 **CPU%** 和 **内存%**（`SystemStats`）。
+- CPU 优先取 `/proc/stat` 第一行的全部核心汇总，两次采样（2 秒）求差值；内存取
   `ActivityManager.MemoryInfo` 的系统总内存 / 可用内存，不需要额外权限。
+- Android 8.0 起，SELinux 的 `untrusted_app` 域禁止普通应用读取 `/proc/stat`
+  （`/proc/loadavg`、`/proc/vmstat`、`/proc/uptime` 同样被禁），只有 `shell`、
+  `system_server`、`dumpstate` 等系统域能读；把 `targetSdkVersion` 降到 27 也不会
+  恢复（`untrusted_app_25/27` 同样没有权限）。读取失败时自动降级：用
+  `android.os.Process.getElapsedCpuTime()`（本应用进程，不含 `xp_capture` 子进程）
+  的 CPU 时间增量，按「墙钟时间 × 核心数」换算成占整机的百分比，标题栏显示
+  `应用 12% · 内存 62%`，降级原因在 `rec.log` 里记录一次。
 - CPU 达到 **90%** 时写入 `rec.log`，持续高负载最多每 30 秒记录一条，避免刷爆日志：
-  `[SYS] 系统 CPU 93%（≥90%）· 内存 71%（11.1 / 15.6 GB）`。
+  整机读数可用时是 `[SYS] 系统 CPU 93%（≥90%）· 内存 71%（11.1 / 15.6 GB）`，
+  降级时是 `[SYS] 本应用 CPU 93%（≥90%，占整机 8 核）· ...`。
 - 采样线程由 `MainActivity` / `RecService` 共用（进程级单例），录制在后台继续跑时
   同样会采样和记日志。
 
+> 普通 APK 在 Android 8+ 上拿不到真正的整机 CPU；只有系统签名 / shell 域运行的程序
+> 才能读 `/proc/stat`。本 App 保持普通安装方式，因此使用上面的降级读数。
+
 > APK 里的包名仍是 `com.shf.camrec`，片段文件名前缀仍是 `CamRec_`（见 `RecService.CLIP_PREFIX`），
-> 改的只是显示名称「自家录制」—— 这样既不会和旧版本并存成两个 App，也不会让 U 盘上的旧片段变成孤儿。
+> 改的只是显示名称「车机监控」—— 这样既不会和旧版本并存成两个 App，也不会让 U 盘上的旧片段变成孤儿。
 
 ## 构建要求
 

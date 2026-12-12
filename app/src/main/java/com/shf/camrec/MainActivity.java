@@ -41,7 +41,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 自家录制 - 12 格卡片主界面（1.5.9）。
+ * 车机监控 - 12 格卡片主界面（1.5.9）。
  *
  * <pre>
  * 行1: 1 开始录制 | 2 查看录制片段 | 3 选择存储目录 | 4 日志
@@ -100,7 +100,7 @@ public final class MainActivity extends Activity {
     private TextView gateLine;
     private TextView segTime;
     private TextView recChip;
-    /** 1.6.0 标题栏右侧：整机 CPU / 内存占用。 */
+    /** 1.6.0 标题栏右侧：CPU / 内存占用（/proc/stat 不可读时降级为本应用 CPU）。 */
     private TextView sysChip;
 
     private TextView clipCount;
@@ -149,7 +149,8 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        // 1.6.0：整机 CPU / 内存采样（RecService 也会启动，重复调用无副作用）。
+        // 1.6.0：CPU / 内存采样（RecService 也会启动，重复调用无副作用）。
+        // 1.6.1：Android 8+ 读不到 /proc/stat 时，SystemStats 自动降级为本应用 CPU。
         SystemStats.start(this);
 
         LinearLayout root = new LinearLayout(this);
@@ -174,7 +175,8 @@ public final class MainActivity extends Activity {
                 + "，当前 CAM=" + RecService.camChannel(this));
         say("1.5.9 新增：打开后 5 秒无操作自动开始录制，10 秒无操作自动返回桌面"
                 + "（回桌面不中断录制）");
-        say("1.6.0 新增：标题栏显示整机 CPU / 内存占用，CPU≥90% 自动写入日志");
+        say("1.6.0 新增：标题栏显示 CPU / 内存占用，CPU≥90% 自动写入日志");
+        say("1.6.1 兼容 Android 8+：/proc/stat 无权限时自动改显本应用 CPU 占比");
         int keep = RecService.getMaxKeep(this);
         say("录像 3 分钟一段 / 最多保留 " + keep + " 段（约 " + keepHours(keep)
                 + " 小时），写满覆盖最旧");
@@ -1102,7 +1104,7 @@ public final class MainActivity extends Activity {
         recChip.setText(on ? "录制中" : "未录制");
         recChip.setTextColor(on ? TXT_OK : TXT_DIM);
 
-        // ---- 1.6.0 整机 CPU / 内存（标题栏）----
+        // ---- 1.6.0 CPU / 内存（标题栏；/proc/stat 不可读时降级为本应用 CPU）----
         sysChip.setText(SystemStats.summary());
         int sysCpu = SystemStats.cpuPercent();
         int sysMem = SystemStats.memPercent();

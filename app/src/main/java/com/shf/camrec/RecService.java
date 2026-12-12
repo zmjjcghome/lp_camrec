@@ -258,7 +258,8 @@ public final class RecService extends Service implements Recorder.Log {
     @Override
     public void onCreate() {
         super.onCreate();
-        // 1.6.0：服务在后台跑时也持续采样整机 CPU / 内存，超阈值照样写日志。
+        // 1.6.0：服务在后台跑时也持续采样 CPU / 内存，超阈值照样写日志。
+        // 1.6.1：读不到 /proc/stat 时由 SystemStats 自动降级为本应用 CPU。
         SystemStats.start(this);
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
